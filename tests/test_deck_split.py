@@ -1,0 +1,92 @@
+"""Deck `split:` / `blocks:` validation, translation and GPU rules."""
+import copy
+
+import pytest
+
+from sma import deck as D
+from sma import gpu
+from sma.campaign_state import amg_family, structure
+
+PETSC = {"lib": "petsc", "solver": "cg", "split": {"P0": [0, 10], "P1": [10, 15]},
+         "precond_params": {"pc_type": "fieldsplit", "pc_fieldsplit_type": "additive",
+                            "fieldsplit_P0_ksp_type": "preonly", "fieldsplit_P0_pc_type": "hypre",
+                            "fieldsplit_P1_ksp_type": "preonly", "fieldsplit_P1_pc_type": "gamg",
+                            "fieldsplit_P1_mg_levels_pc_type": "sor",
+                            "fieldsplit_P1_mg_coarse_pc_type": "lu"}}
+HYPRE = {"lib": "hypre", "solver": "pcg", "split": {"a": [0, 10], "b": [10, 15]},
+         "blocks": {"a": {"precond_params": {"CoarsenType": 8, "RelaxType": 18}},
+                    "b": {"precond_params": {"CoarsenType": 6, "AggInterpType": 6}}}}
+
+
+def v(d, n=15):
+    return D.validate(copy.deepcopy(d), n)
+
+
+def test_valid_decks():
+    assert structure(v(PETSC)) == "block" and structure(v({"lib": "petsc", "solver": "cg"})) == "monolithic"
+    v(HYPRE)
+
+
+@pytest.mark.parametrize("split,msg", [
+    ({"a": [0, 10]}, "at least 2"),
+    ({"a": [0, 10], "b": [11, 15]}, "must start at 10"),
+    ({"a": [0, 10], "b": [10, 14]}, "has 15 rows"),
+    ({"a_x": [0, 10], "b": [10, 15]}, "letters and digits"),
+    ({"a": [0, 10], "b": [10, 10]}, "non-empty"),
+])
+def test_bad_split(split, msg):
+    d = copy.deepcopy(PETSC); d["split"] = split
+    with pytest.raises(D.DeckError, match=msg):
+        v(d)
+
+
+def test_hypre_blocks_must_match():
+    d = copy.deepcopy(HYPRE); del d["blocks"]["b"]
+    with pytest.raises(D.DeckError, match="exactly the split names"):
+        v(d)
+    d = copy.deepcopy(HYPRE); d["precond_params"] = {"CoarsenType": 8}
+    with pytest.raises(D.DeckError, match="blocks:"):
+        v(d)
+
+
+def test_blocks_only_for_hypre_and_petsc_needs_fieldsplit():
+    d = copy.deepcopy(PETSC); d["blocks"] = {"P0": {}, "P1": {}}
+    with pytest.raises(D.DeckError, match="hypre only"):
+        v(d)
+    d = copy.deepcopy(PETSC); d["precond_params"]["pc_type"] = "gamg"
+    with pytest.raises(D.DeckError, match="fieldsplit"):
+        v(d)
+
+
+def test_translate(tmp_path):
+    f = D.translate(v(PETSC), 1e-6, tmp_path / "p")
+    assert (tmp_path / "p" / "split.txt").read_text() == "split P0 0 10\nsplit P1 10 15\n"
+    assert f["split"].endswith("split.txt")
+    assert "-fieldsplit_P0_pc_type hypre" in (tmp_path / "p" / "petsc.opts").read_text()
+    D.translate(v(HYPRE), 1e-6, tmp_path / "h")
+    cfg = (tmp_path / "h" / "hypre.cfg").read_text()
+    assert "block_param a CoarsenType 8" in cfg and "block_param b AggInterpType 6" in cfg
+    assert "precond_param" not in cfg
+
+
+def test_gpu_rules_see_through_fieldsplit():
+    d = v(PETSC)
+    f = {x["key"]: x for x in gpu.classify(d)}
+    assert f["fieldsplit_P1_mg_levels_pc_type"]["status"] == "host_only"       # sor under a split
+    assert f["fieldsplit_P1_mg_coarse_pc_type"]["status"] == "exempt"
+    assert f["pc_type"]["status"] == "host_setup_unmeasured"                   # k = 0: allowed
+    assert any(x["key"] == "pc_type" for x in gpu.refused(d, setup_measured=True))  # k > 0: refused
+
+
+def test_gpu_rules_hypre_blocks():
+    keys = {(x["key"], x["status"]) for x in gpu.refused(v(HYPRE))}
+    assert ("blocks / b / CoarsenType", "host_only") in keys
+    assert ("blocks / b / AggInterpType", "ruled_out") in keys
+    assert not any(k.startswith("blocks / a") for k, _ in keys)
+
+
+def test_amg_family_blocks():
+    assert amg_family(v(PETSC)) == "classical"   # a hypre sub-preconditioner
+    d = copy.deepcopy(PETSC); d["precond_params"]["fieldsplit_P0_pc_type"] = "gamg"
+    assert amg_family(v(d)) == "aggregation"
+    assert amg_family(v(HYPRE)) == "classical"

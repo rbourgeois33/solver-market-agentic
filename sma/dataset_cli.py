@@ -4,6 +4,8 @@ campaigns. Bring your own matrices; nothing here generates them.
   sma-dataset add-matrix FILE --name NAME --origin TEXT [--blocks TEXT] [--rhs ones|zeros|FILE]
       FILE: MatrixMarket (.mtx) or PETSc binary (32/64-bit indices, a trailing Vec is ignored).
       Submits one CPU job: convert + analyze into $SMA_WORK/data/NAME, then package into the dataset.
+  sma-dataset refresh-matrix NAME [--system DIR]  rewrite NAME's info from its system's current analysis.json
+                                               (re-analyze first with `sma-tools analyze` in a job; light)
   sma-dataset add-campaign CAMPAIGN_DIR...     add the configurations a campaign ran (light, login node)
   sma-dataset build                            regenerate best.jsonl, best/ and the card README.md
   sma-dataset publish [--repo OWNER/NAME]      upload to the Hugging Face dataset repo ($SMA_HF_REPO)
@@ -33,6 +35,9 @@ def main(argv=None) -> int:
     s.add_argument("--blocks", default="", help="unknown blocks in row order, e.g. 'u: rows 0-999; p: rows 1000-1499'")
     s.add_argument("--rhs", default="ones", help="ones | zeros | rhs file (default ones)")
     s.add_argument("--here", action="store_true", help="run now in this process (inside the job)")
+    s = sub.add_parser("refresh-matrix", help="rewrite a matrix's info from its system's analysis.json")
+    s.add_argument("name")
+    s.add_argument("--system", default=None, help="system dir (default $SMA_WORK/data/NAME)")
     s = sub.add_parser("add-campaign", help="add the configurations run by campaign(s)")
     s.add_argument("campaigns", nargs="+")
     sub.add_parser("build", help="regenerate best.jsonl, best/ and README.md")
@@ -55,6 +60,9 @@ def main(argv=None) -> int:
         if out.returncode:
             raise SystemExit(out.stderr)
         print(f"{a.name}: job {out.stdout.strip()} (log: $SMA_WORK/logs/sma-mtx-{a.name}-<job>.out)")
+    elif a.cmd == "refresh-matrix":
+        system = a.system or str(sma_work() / "data" / a.name)
+        print("refreshed:", D.add_matrix(system, ds, a.name, refresh=True))
     elif a.cmd == "add-campaign":
         for c in a.campaigns:
             n, x = D.add_campaign(c, ds)

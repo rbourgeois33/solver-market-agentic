@@ -23,3 +23,5 @@ export SPACK_PYTHON=/usr/bin/python3
 # shell); the token is the one stored by `hf auth login` in ~/.cache/huggingface (HF_HOME must point there).
 export SMA_HF_SETUP="module purge; module load pytorch-gpu/py3/2.8.0"
 export SMA_HF_REPO=${SMA_HF_REPO:-moletteremi/solver-market-agentic-database}
+# Test-only Python packages (pytest), installed with: pip install --target $SMA_WORK/pylib pytest
+export PYTHONPATH=$SMA_WORK/pylib${PYTHONPATH:+:$PYTHONPATH}

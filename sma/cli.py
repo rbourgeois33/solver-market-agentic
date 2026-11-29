@@ -19,12 +19,13 @@ def cmd_convert(a):
 def cmd_analyze(a):
     import json
     from pathlib import Path
-    from .analyze import analyze, summary
+    from .analyze import ANALYSIS_VERSION, analyze, summary
     from .convert import sha256
     out = Path(a.out) if a.out else Path(a.csr).with_name("analysis.json")
     h = sha256(Path(a.csr))
     old = json.loads(out.read_text()) if out.exists() else None
     if (not a.force and old and old.get("csr_sha256") == h
+            and old.get("analysis_version", 1) >= ANALYSIS_VERSION
             and ("eigen_estimates" in old or not a.eigs)):
         print(summary(old))
         print(f"full report: {out} (already analysed: same A.csr; --force to redo)")

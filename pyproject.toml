@@ -11,9 +11,13 @@ dependencies = ["numpy", "scipy", "pyyaml"]
 
 [project.optional-dependencies]
 store = ["zstandard", "huggingface_hub"]
+test = ["pytest"]
 
 [project.scripts]
 sma-tools = "sma.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["sma*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

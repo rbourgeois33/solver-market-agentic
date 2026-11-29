@@ -37,6 +37,7 @@ hypre:
 petsc:
   # keys = PETSc option names without the dash, in solver_params / precond_params / backend_params.
   # A prefix mg_levels_ or mg_levels_<i>_ applies the same rule to level smoothers; mg_coarse_* is exempt.
+  # Prefixes fieldsplit_<name>_ (sub-solvers of a split, any depth) are stripped first.
   rules:
     mat_type:
       gpu: [aijkokkos, aijcusparse, seqaijkokkos, seqaijcusparse, mpiaijkokkos, mpiaijcusparse]
@@ -116,6 +117,11 @@ setup_rules:
 # ---------------------------------------------------------------------------------------------
 # Do not try: values refused like host-only ones (not charged). A plain list, without justification
 # (decision 2026-11-27: the agent gets no results from earlier campaigns).
+  petsc:
+    pc_type:
+      host_only: [fieldsplit]
+      source: "petsc-3.26.1 src/ksp/pc/impls/fieldsplit/fieldsplit.c:705-765 PCSetUp_FieldSplit extracts each split with MatCreateSubMatrix; neither MatSetOps_SeqAIJKokkos (src/mat/impls/aij/seq/kokkos/aijkok.kokkos.cxx) nor aijcusparse.cu define createsubmatrix, so the inherited host MatCreateSubMatrix_SeqAIJ (src/mat/impls/aij/seq/aij.c:2382) runs. The sub-solvers' apply stays on the GPU."
+
 do_not_try:
   muelu:
     "multigrid algorithm": [unsmoothed]

@@ -31,13 +31,25 @@ KRYLOV_FAMILIES = {
 
 
 def amg_family(d: dict) -> str:
-    """'classical' (C/F selection) or 'aggregation'."""
+    """'classical' (C/F selection) or 'aggregation'. Block decks (split:): the family of the blocks' AMG
+    ('classical' if any block uses classical AMG)."""
     if d["lib"] == "hypre":
         return "classical"
     if d["lib"] == "muelu":
         return "aggregation"
-    t = str(d["precond_params"].get("pc_gamg_type", "agg")).lower()
-    return "classical" if t == "classical" else "aggregation"
+    import re
+    pp = d["precond_params"]
+    for k, v in pp.items():  # PETSc: whole-matrix or per-split (fieldsplit_<name>_) preconditioners
+        base = re.sub(r"^(?:fieldsplit_[A-Za-z0-9]+_)*", "", k)
+        if (base == "pc_type" and str(v).lower() == "hypre") or \
+                (base == "pc_gamg_type" and str(v).lower() == "classical"):
+            return "classical"
+    return "aggregation"
+
+
+def structure(d: dict) -> str:
+    """'block' (the deck splits the matrix into contiguous row blocks, `split:`) or 'monolithic'."""
+    return "block" if d.get("split") else "monolithic"
 
 
 def krylov_family(d: dict) -> str | None:
@@ -113,6 +125,10 @@ class Campaign:
         k = self.params["solves_per_setup"]
         return tv if k == 0 else (ts + k * tv) / k
 
+    def nrows(self) -> int | None:
+        f = Path(self.params["system"]) / "system.json"
+        return json.loads(f.read_text())["nrows"] if f.exists() else None
+
     def best(self) -> dict | None:
         ok = [e for e in self.journal() if e.get("valid")]
         return min(ok, key=lambda e: e["cost"]) if ok else None
@@ -149,7 +165,7 @@ class Campaign:
     def _submit_and_wait(self, deck_path: str, why: str, timeout: float, poll: float) -> dict:
         if not why or len(why.strip()) < 10:
             raise SystemExit("--why is required: state the hypothesis this configuration tests")
-        d = deckmod.load(deck_path)
+        d = deckmod.load(deck_path, self.nrows())
         self.check_deck(d)
         if self.remaining() <= 0:
             raise SystemExit(f"budget exhausted ({self.params['budget']} configurations used)")

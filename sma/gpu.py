@@ -39,30 +39,46 @@ def _value_rule(key, value, r) -> dict:
 def _hypre(deck: dict) -> list[dict]:
     R = rules()["hypre"]
     out = []
-    for key, value in deck.get("precond_params", {}).items():
-        if key in R["exempt"]:
-            out.append(_f(key, value, "exempt", "coarsest level: host or GPU allowed"))
-            continue
-        r = R["rules"].get(key.split(":")[0])
-        if r:
-            out.append(_value_rule(key, value, r))
+    for where, pp in _hypre_precond_lists(deck):
+        for key, value in pp.items():
+            if key in R["exempt"]:
+                out.append(_f(where + key, value, "exempt", "coarsest level: host or GPU allowed"))
+                continue
+            r = R["rules"].get(key.split(":")[0])
+            if r:
+                out.append(_value_rule(where + key, value, r))
     return out
 
 
+def _hypre_precond_lists(deck: dict):
+    """(location prefix, BoomerAMG params): the whole-matrix preconditioner, or one per block."""
+    if deck.get("blocks"):
+        for name, b in deck["blocks"].items():
+            yield f"blocks / {name} / ", (b or {}).get("precond_params", {}) or {}
+    else:
+        yield "", deck.get("precond_params", {})
+
+
 # ------------------------------------------------------------------ petsc
+_FIELDSPLIT = re.compile(r"^(?:fieldsplit_[A-Za-z0-9]+_)*")   # split names: letters and digits only
+
+
 def _petsc(deck: dict) -> list[dict]:
     R = rules()["petsc"]
     opts = {**deck.get("solver_params", {}), **deck.get("precond_params", {}), **deck.get("backend_params", {})}
     opts.setdefault("ksp_type", deck.get("solver"))
     out = []
     for key, value in opts.items():
-        if key.startswith(R["exempt_prefix"]):
+        split_prefix = _FIELDSPLIT.match(key).group(0)
+        rest = key[len(split_prefix):]
+        if rest.startswith(R["exempt_prefix"]):
             out.append(_f(key, value, "exempt", "coarsest level: host or GPU allowed"))
             continue
-        m = re.match(r"^((?:mg_levels_(?:\d+_)?)?)(mat_type|vec_type|pc_type|ksp_type)$", key)
+        m = re.match(r"^((?:mg_levels_(?:\d+_)?)?)(mat_type|vec_type|pc_type|ksp_type)$", rest)
         if not m:
             continue
         prefix, base = m.groups()
+        prefix = split_prefix + prefix
         r = R["rules"][base]
         if base == "pc_type" and value in r.get("factor", []):
             solver = opts.get(f"{prefix}pc_factor_mat_solver_type")
@@ -130,7 +146,11 @@ def _extra(deck: dict, setup_measured: bool) -> list[dict]:
     k = 0). Setup rules with a "default" also check the library default when the deck does not set the key."""
     R, lib, out = rules(), deck["lib"], []
     params = {**deck.get("precond_params", {}), **deck.get("solver_params", {})}
+    if deck.get("blocks"):
+        params["blocks"] = {n: (b or {}).get("precond_params", {}) or {} for n, b in deck["blocks"].items()}
     for loc, k, v in _walk(params):
+        if lib == "petsc":
+            k = k[len(_FIELDSPLIT.match(k).group(0)):]
         r = R.get("do_not_try", {}).get(lib, {}).get(k)
         if r and v in r:
             out.append(_f(loc, v, "ruled_out", "", DO_NOT_TRY))
@@ -164,10 +184,16 @@ def classify(deck: dict, setup_measured: bool = False) -> list[dict]:
         key = f["key"].split(" / ")[-1].split(":")[0] if deck["lib"] == "hypre" else f["key"].split(" / ")[-1]
         if key in ro and f["value"] in ro[key]:
             f.update(status="ruled_out", source="", note=DO_NOT_TRY)
-    seen = {(f["key"], str(f["value"])) for f in base}
-    return base + [f for f in _extra(deck, setup_measured) if (f["key"], str(f["value"])) not in seen
-                   and not any(f["key"].endswith(b["key"].split(" / ")[-1]) and str(f["value"]) == str(b["value"])
-                               for b in base)]
+    out = list(base)
+    for e in _extra(deck, setup_measured):
+        same = [b for b in base if (b["key"] == e["key"] or e["key"].endswith(b["key"].split(" / ")[-1]))
+                and str(b["value"]) == str(e["value"])]
+        if not same:
+            out.append(e)
+        elif e["status"].startswith("host") and all(b["status"] not in REFUSED for b in same):
+            for b in same:  # a value the GPU rule allows can still be a host setup step (e.g. pc_type fieldsplit)
+                b.update(status=e["status"], source=e["source"], note=e["note"])
+    return out
 
 
 def refused(deck: dict, setup_measured: bool = False) -> list[dict]:

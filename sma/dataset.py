@@ -88,17 +88,38 @@ def _write_mtx_gz(A, out: Path, chunk: int = 4_000_000) -> None:
     tmp.replace(out)
 
 
+def blocks_detected(ana: dict) -> dict:
+    """Compact view of analysis.json `blocks`: per detector, the contiguous blocks [start, end)."""
+    out = {}
+    for det, d in ana.get("blocks", {}).get("detectors", {}).items():
+        if d.get("splits"):
+            out[det] = {"blocks": {b["name"]: b["rows"] for b in d["blocks"]},
+                        "cross_fraction_of_offdiag": d["cross_fraction_of_offdiag"]}
+        else:
+            out[det] = {}
+    return out
+
+
 def add_matrix(system: str, ds_dir: str, name: str | None = None, origin: str = "",
-               also_from: list[str] | None = None, blocks: str = "") -> str:
+               also_from: list[str] | None = None, blocks: str = "", refresh: bool = False) -> str:
     """Package a converted system. MatrixMarket sources are gzipped as is; other sources (PETSc binary)
     are written as MatrixMarket from the converted CSR. Matrices are deduplicated on the CSR sha256: an
-    existing entry with the same matrix only gets `also_from` appended."""
+    existing entry with the same matrix only gets `also_from` appended. refresh=True rewrites the entry
+    `name` (info.json, matrices.jsonl) from the system's current analysis, keeping origin/blocks/also_from
+    unless given."""
     system, ds = Path(system), Path(ds_dir)
     meta = json.loads((system / "system.json").read_text())
     ana = json.loads((system / "analysis.json").read_text()) if (system / "analysis.json").exists() else {}
     name = name or system.name
     for m in _read_jsonl(ds / "matrices.jsonl"):  # same matrix already in the dataset
         if m.get("system_sha256", {}).get("A.csr") == meta["sha256"]["A.csr"]:
+            if refresh:
+                if m["name"] != name:
+                    raise ValueError(f"{system}: this matrix is {m['name']!r} in the dataset, not {name!r}")
+                origin = origin or m.get("origin", "")
+                blocks = blocks or m.get("blocks", "")
+                also_from = sorted(set(also_from or []) | set(m.get("also_from", [])))
+                break
             m["also_from"] = sorted(set(m.get("also_from", [])) | {name, *(also_from or [])} - {m["name"]})
             rows = [x if x["name"] != m["name"] else m for x in _read_jsonl(ds / "matrices.jsonl")]
             _write_jsonl(ds / "matrices.jsonl", rows)
@@ -137,7 +158,8 @@ def add_matrix(system: str, ds_dir: str, name: str | None = None, origin: str = 
     st = ana.get("structure", {})
     mtx_bytes = src.stat().st_size if src.suffix == ".mtx" else None
     info = {"name": name, "nrows": meta["nrows"], "nnz": meta["nnz"], "origin": origin, "files": files,
-            "blocks": blocks, "also_from": sorted(set(also_from or []) - {name}),
+            "blocks": blocks, "blocks_detected": blocks_detected(ana),
+            "also_from": sorted(set(also_from or []) - {name}),
             "source_file": src.name, "mtx_bytes": mtx_bytes, "mtx_gz_bytes": (mdir / "A.mtx.gz").stat().st_size,
             "system_sha256": meta["sha256"],
             "symmetric": ana.get("symmetry", {}).get("numerically_symmetric"),
@@ -317,10 +339,14 @@ def _card(ds: Path, best: list[dict]) -> str:
         lines.append(f"| {b['matrix']} | {b['gpu']} | {b['k']} | {b['tol']:g} | {b['cost_s'] * 1e3:.2f} ms | "
                      f"{b['lib']} | {b['solver']} | {b['iterations']} | [{Path(b['deck_file']).name}]"
                      f"({b['deck_file']}) |")
-    lines += ["", "## Matrices", "", "| matrix | rows | nonzeros | MatrixMarket size | origin |", "|---|---|---|---|---|"]
+    lines += ["", "## Matrices", "",
+              "| matrix | rows | nonzeros | MatrixMarket size | detected blocks (rows [start, end)) | origin |",
+              "|---|---|---|---|---|---|"]
     for m in mats:
         size = f"{m['mtx_bytes'] / 1e9:.2f} GB" if m.get("mtx_bytes") else f"{m.get('mtx_gz_bytes', 0) / 1e9:.2f} GB (gz)"
-        lines.append(f"| {m['name']} | {m['nrows']:,} | {m['nnz']:,} | {size} | {m['origin']} |")
+        bd = m.get("blocks_detected", {}).get("coupling_stencil", {}).get("blocks")
+        bdt = ", ".join(f"{k} [{a}, {b})" for k, (a, b) in bd.items()) if bd else "-"
+        lines.append(f"| {m['name']} | {m['nrows']:,} | {m['nnz']:,} | {size} | {bdt} | {m['origin']} |")
     lines += [
         "", f"{len(runs)} configurations in total, GPUs: {', '.join(gpus)}.", "",
         "## How a configuration is measured", "",

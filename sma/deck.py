@@ -8,6 +8,13 @@
   solver_params:   {native Krylov parameters}       (optional)
   precond_params:  {native AMG parameters}          (optional)
   backend_params:  {library-wide GPU settings}      (optional)
+  split:           {name: [start, end], ...}         (optional) contiguous row blocks [start, end), in row
+                   order, covering every row; names are yours (letters and digits). See the system's
+                   analysis.json `blocks` for detected candidates.
+      petsc: used by pc_type fieldsplit (one IS per name, in this order): options fieldsplit_<name>_...
+      hypre: additive block-Jacobi, one BoomerAMG per block, with its own parameters in
+             blocks: {name: {precond_params: {...}}}   (precond_params at the top level is then not allowed)
+      muelu: Stratimikos/Teko block preconditioner, native ParameterList in precond_params
 
 Only keys present are passed; everything else keeps the library default.
 Native names:
@@ -27,6 +34,7 @@ the campaign tolerance is used for the library's own stopping test.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
@@ -41,15 +49,15 @@ class DeckError(ValueError):
     pass
 
 
-def load(path: str | Path) -> dict:
+def load(path: str | Path, nrows: int | None = None) -> dict:
     d = yaml.safe_load(Path(path).read_text())
-    return validate(d)
+    return validate(d, nrows)
 
 
-def validate(d: dict) -> dict:
+def validate(d: dict, nrows: int | None = None) -> dict:
     if not isinstance(d, dict):
         raise DeckError("deck must be a mapping")
-    extra = set(d) - {"lib", "solver", *SECTIONS, "comment"}
+    extra = set(d) - {"lib", "solver", *SECTIONS, "comment", "split", "blocks"}
     if extra:
         raise DeckError(f"unknown top-level keys: {sorted(extra)}")
     if d.get("lib") not in LIBS:
@@ -66,7 +74,46 @@ def validate(d: dict) -> dict:
             raise DeckError(f"{s} must be a mapping")
     if d["lib"] == "muelu" and d["backend_params"]:
         raise DeckError("muelu has no backend_params (Kokkos/cuSPARSE choices are build-time)")
+    _validate_split(d, nrows)
     return d
+
+
+_NAME = re.compile(r"^[A-Za-z0-9]+$")
+
+
+def _validate_split(d: dict, nrows: int | None) -> None:
+    sp, bl = d.get("split"), d.get("blocks")
+    if sp is None:
+        if bl is not None:
+            raise DeckError("blocks: needs a split: (the row ranges of the blocks)")
+        return
+    if not isinstance(sp, dict) or len(sp) < 2:
+        raise DeckError("split must map at least 2 block names to [start, end] row ranges")
+    prev = 0
+    for name, r in sp.items():
+        if not _NAME.match(str(name)):
+            raise DeckError(f"split name {name!r}: letters and digits only (it becomes a PETSc prefix)")
+        if not (isinstance(r, (list, tuple)) and len(r) == 2 and all(isinstance(x, int) for x in r)):
+            raise DeckError(f"split {name}: expected [start, end] (integers, end excluded), got {r!r}")
+        if r[0] != prev or r[1] <= r[0]:
+            raise DeckError(f"split {name}: {r} must start at {prev} (blocks in row order, contiguous, "
+                            "non-empty)")
+        prev = r[1]
+    if nrows is not None and prev != nrows:
+        raise DeckError(f"split covers rows [0, {prev}) but the matrix has {nrows} rows")
+    if d["lib"] == "hypre":
+        if not isinstance(bl, dict) or set(bl) != set(sp):
+            raise DeckError(f"hypre with split: needs blocks: with exactly the split names {list(sp)}")
+        if d["precond_params"]:
+            raise DeckError("hypre with split: put BoomerAMG parameters in blocks: {name: {precond_params}}")
+        for name, b in bl.items():
+            b = b or {}
+            if set(b) - {"precond_params"} or not isinstance(b.get("precond_params", {}) or {}, dict):
+                raise DeckError(f"blocks {name}: only precond_params (a mapping) is allowed")
+    elif bl is not None:
+        raise DeckError(f"blocks: is for hypre only ({d['lib']}: use native parameters, see docs/decks.md)")
+    if d["lib"] == "petsc" and str(d["precond_params"].get("pc_type", "")) != "fieldsplit":
+        raise DeckError("petsc with split: needs precond_params pc_type: fieldsplit")
 
 
 # ---------------------------------------------------------------- per-library translation
@@ -82,13 +129,21 @@ def _scalar(v) -> str:
     return s
 
 
+def split_lines(d: dict) -> list[str]:
+    """'split <name> <start> <end>' lines (driver protocol), in row order."""
+    return [f"split {n} {a} {b}" for n, (a, b) in (d.get("split") or {}).items()]
+
+
 def to_hypre(d: dict, tol: float) -> str:
-    """'section key value' lines, parsed by the hypre driver's setter table."""
+    """'section key value' lines, parsed by the hypre driver's setter table. With a split:
+    'block_param <name> key value' lines, one BoomerAMG per block (the split itself: split.txt)."""
     sp = dict(d["solver_params"])
     sp.setdefault("Tol", tol)
     lines = [f"solver {d['solver']}"]
     lines += [f"solver_param {k} {_scalar(v)}" for k, v in sp.items()]
     lines += [f"precond_param {k} {_scalar(v)}" for k, v in d["precond_params"].items()]
+    for name, b in (d.get("blocks") or {}).items():
+        lines += [f"block_param {name} {k} {_scalar(v)}" for k, v in ((b or {}).get("precond_params") or {}).items()]
     lines += [f"backend_param {k} {_scalar(v)}" for k, v in d["backend_params"].items()]
     return "\n".join(lines) + "\n"
 
@@ -145,13 +200,21 @@ def translate(d: dict, tol: float, out_dir: Path) -> dict:
     lib = d["lib"]
     if lib == "hypre":
         (out_dir / "hypre.cfg").write_text(to_hypre(d, tol))
-        return {"lib": lib, "config": str(out_dir / "hypre.cfg")}
+        return {"lib": lib, "config": str(out_dir / "hypre.cfg"), **_split_field(d, out_dir)}
     if lib == "muelu":
         name, belos, muelu = to_muelu(d, tol)
         (out_dir / "belos.xml").write_text(belos)
         (out_dir / "muelu.xml").write_text(muelu)
         return {"lib": lib, "solver": name, "belos_xml": str(out_dir / "belos.xml"),
-                "muelu_xml": str(out_dir / "muelu.xml")}
+                "muelu_xml": str(out_dir / "muelu.xml"), **_split_field(d, out_dir)}
     opts = to_petsc(d, tol)
     (out_dir / "petsc.opts").write_text(opts)  # no trailing newline (PETSc splits on spaces only)
-    return {"lib": lib, "config": str(out_dir / "petsc.opts")}
+    return {"lib": lib, "config": str(out_dir / "petsc.opts"), **_split_field(d, out_dir)}
+
+
+def _split_field(d: dict, out_dir: Path) -> dict:
+    """The split, for the drivers that read it from a separate file (request key `split`)."""
+    if not d.get("split"):
+        return {}
+    (out_dir / "split.txt").write_text("\n".join(split_lines(d)) + "\n")
+    return {"split": str(out_dir / "split.txt")}
