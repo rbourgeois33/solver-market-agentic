@@ -131,11 +131,11 @@ def block_size(A: sp.csr_matrix, candidates=range(2, 9)) -> dict:
 # blocks get generic names b0, b1, ...; a deck names its own split (`split:`), see docs/decks.md.
 
 ANALYSIS_VERSION = 2
-_BLOCK_MIN_FRAC = 0.005     # a block has at least 0.5% of the rows
-_SEG_MIN_GAIN = 0.5         # a split must remove at least half of the segment's feature variance
+_BLOCK_MIN_FRAC = 0.02      # a block has at least 2% of the rows (grid-edge rows are not a field)
+_SEG_MIN_GAIN = 0.2         # a change point must remove at least 20% of the feature's total variance
 _SEG_MAX_BLOCKS = 4
-_SNAP_FRAC = 0.001          # coupling detector: snap window (fraction of the rows, at least 16)
-_CROSS_MAX = 0.05           # coupling detector: keep splits crossed by < 5% of the off-diagonal nnz
+_MERGE_FRAC = 0.002         # change points of different features closer than this (fraction of rows, >= 32) merge
+_ZOOM = 32                  # rows shown on each side of a candidate
 
 
 def _best_split(f: np.ndarray, c1: np.ndarray, c2: np.ndarray, lo: int, hi: int, min_rows: int):
@@ -149,11 +149,13 @@ def _best_split(f: np.ndarray, c1: np.ndarray, c2: np.ndarray, lo: int, hi: int,
     sl = c1[s] - c1[lo]; sr = c1[hi] - c1[s]
     ql = c2[s] - c2[lo]; qr = c2[hi] - c2[s]
     sse = (ql - sl * sl / nl) + (qr - sr * sr / nr)
-    tot = (c2[hi] - c2[lo]) - (c1[hi] - c1[lo]) ** 2 / n
-    if tot <= 1e-12 * max(1.0, abs(c2[hi] - c2[lo])):
+    seg = (c2[hi] - c2[lo]) - (c1[hi] - c1[lo]) ** 2 / n
+    N = len(c1) - 1
+    tot = c2[N] - c1[N] ** 2 / N          # variance removed is measured against the whole feature
+    if seg <= 1e-12 * max(1.0, abs(c2[hi] - c2[lo])) or tot <= 0:
         return None
     k = int(np.argmin(sse))
-    return int(s[k]), float(1.0 - sse[k] / tot)
+    return int(s[k]), float((seg - sse[k]) / tot)
 
 
 def segment(f: np.ndarray, min_rows: int, min_gain: float = _SEG_MIN_GAIN,
@@ -245,58 +247,77 @@ def block_stats(A: sp.csr_matrix, splits: list[int]) -> dict:
             "cross_nnz": cross, "cross_fraction_of_offdiag": cross / max(1, offdiag_total)}
 
 
-def blocks(A: sp.csr_matrix) -> dict:
-    """Two detectors of contiguous row blocks; both are reported, the agent decides.
-    - pattern: change points of nnz/row (fields with different stencils), approximate (a few rows);
-    - coupling_stencil: change points of nnz/row, log10|diag| and relative row sum, kept only
-      when few off-diagonal entries cross the split; plus the least-crossed interior row."""
+def row_features(A: sp.csr_matrix) -> dict[str, np.ndarray]:
+    """Per-row features whose mean changes between fields numbered one after the other."""
     n = A.shape[0]
-    min_rows = max(1, int(_BLOCK_MIN_FRAC * n))
-    nnz_row = np.diff(A.indptr).astype(np.float64)
+    ip = A.indptr
+    nnz_row = np.diff(ip).astype(np.float64)
     d = np.abs(A.diagonal())
-    logd = np.log10(np.where(d > 0, d, np.nan))
-    logd = np.where(np.isfinite(logd), logd, np.nanmin(logd) if np.isfinite(logd).any() else 0.0)
+    with np.errstate(divide="ignore"):
+        logd = np.log10(d)
+    fin = np.isfinite(logd)
+    logd = np.where(fin, logd, logd[fin].min() if fin.any() else 0.0)
     rs = A @ np.ones(n)
     absrow = np.asarray(abs(A).sum(axis=1)).ravel()
     with np.errstate(divide="ignore", invalid="ignore"):
         relrs = np.where(absrow > 0, np.abs(rs) / absrow, 0.0)
-    features = {"nnz_per_row": nnz_row, "log10_abs_diag": logd, "rel_row_sum": relrs}
-    seg = {k: segment(v, min_rows) for k, v in features.items()}
+    i = np.arange(n)
+    nonempty = nnz_row > 0
+    mincol = np.where(nonempty, np.minimum.reduceat(A.indices, np.minimum(ip[:-1], max(A.nnz - 1, 0))), i)
+    maxcol = np.where(nonempty, np.maximum.reduceat(A.indices, np.minimum(ip[:-1], max(A.nnz - 1, 0))), i)
+    return {"nnz_per_row": nnz_row, "log10_abs_diag": logd, "rel_row_sum": relrs,
+            "_mincol": mincol, "_maxcol": maxcol}   # zoom only
 
+
+def zoom(A: sp.csr_matrix, f: dict, s: int, w: int = _ZOOM) -> list[list]:
+    """Rows [s-w, s+w): [row, nnz, log10|diag|, min col, max col] to locate the exact boundary."""
+    a, b = max(0, s - w), min(A.shape[0], s + w)
+    return [[int(r), int(f["nnz_per_row"][r]), round(float(f["log10_abs_diag"][r]), 2),
+             int(f["_mincol"][r]), int(f["_maxcol"][r])] for r in range(a, b)]
+
+
+def blocks(A: sp.csr_matrix) -> dict:
+    """Fields numbered one after the other (contiguous row blocks). Both detectors are reported; their
+    change points are APPROXIMATE (rows at a field edge can look like the other field): the zoom around
+    each candidate and `sma-tools split-stats` let the agent pin and check the exact split.
+    - pattern: change points of nnz/row (fields with different stencils);
+    - coupling_stencil: change points of nnz/row, log10|diag| and relative row sum, merged.
+    Coupling between the blocks (cross entries, relative Frobenius norm) is information, not a filter:
+    strongly coupled fields (e.g. P0/P1 pressure) are still fields."""
+    n = A.shape[0]
+    min_rows = max(1, int(_BLOCK_MIN_FRAC * n))
+    f = row_features(A)
+    seg = {k: segment(v, min_rows) for k, v in f.items() if not k.startswith("_")}
     cross = cross_profile(A)
     offdiag_total = max(1, int(A.nnz - (A.diagonal() != 0).sum()))
-    # Feature change points are approximate (rows at a field edge have truncated stencils): snap each
-    # one to the least-crossed row within a small window.
-    w = max(16, int(_SNAP_FRAC * n))
-    cand: dict[int, dict] = {}
-    for k, sp_ in seg.items():
-        for x in sp_:
-            a, b = max(1, x["row"] - w), min(n - 1, x["row"] + w)
-            r0 = int(a + np.argmin(cross[a:b + 1]))
-            c = cand.setdefault(r0, {"row": r0, "found_by": {}, "feature_change_rows": {}})
-            c["found_by"][k] = round(x["variance_removed"], 4)
-            c["feature_change_rows"][k] = x["row"]
-    if n >= 2 * min_rows:
-        inner = np.arange(min_rows, n - min_rows + 1)
-        s_min = int(inner[np.argmin(cross[inner])])
-        cand.setdefault(s_min, {"row": s_min, "found_by": {}, "feature_change_rows": {}}
-                        )["found_by"]["least_crossed"] = True
-    for c in cand.values():
-        c["cross_nnz"] = int(cross[c["row"]])
-        c["cross_fraction_of_offdiag"] = float(cross[c["row"]] / offdiag_total)
-    cands = sorted(cand.values(), key=lambda c: c["row"])
 
-    out = {"note": "contiguous row blocks [start, end) with generic names b0, b1, ...; a deck uses a "
-                   "split with `split: {name: [start, end], ...}` (names are yours), see docs/decks.md",
+    pts = sorted((x["row"], k, x["variance_removed"]) for k, v in seg.items() for x in v)
+    w = max(32, int(_MERGE_FRAC * n))
+    groups: list[list] = []
+    for p in pts:
+        if groups and p[0] - groups[-1][-1][0] <= w:
+            groups[-1].append(p)
+        else:
+            groups.append([p])
+    cands = []
+    for g in groups:
+        row = int(np.median([p[0] for p in g]))
+        cands.append({"row": row, "found_by": {k: {"row": r, "variance_removed": round(v, 4)} for r, k, v in g},
+                      "cross_nnz": int(cross[row]),
+                      "cross_fraction_of_offdiag": float(cross[row] / offdiag_total),
+                      "zoom_columns": ["row", "nnz", "log10|diag|", "min col", "max col"],
+                      "zoom": zoom(A, f, row)})
+
+    out = {"note": "fields numbered one after the other = contiguous row blocks [start, end), generic names "
+                   "b0, b1, ...; change points are approximate: read the zoom around each candidate to find "
+                   "the exact first row of the next field, check a split with `sma-tools split-stats`, then "
+                   "use it in a deck: `split: {name: [start, end], ...}` (names are yours), see docs/decks.md",
            "candidate_splits": cands, "detectors": {}}
     pat = [x["row"] for x in seg["nnz_per_row"]]
     out["detectors"]["pattern"] = block_stats(A, pat) if pat else {"splits": []}
-    out["detectors"]["pattern"]["note"] = "raw nnz/row change points: may be off by a few rows"
-    cs = [c["row"] for c in cands if c["cross_fraction_of_offdiag"] < _CROSS_MAX
-          and any(k != "least_crossed" for k in c["found_by"])]
+    cs = [c["row"] for c in cands]
     out["detectors"]["coupling_stencil"] = block_stats(A, cs) if cs else {"splits": []}
     return out
-
 
 def eig_estimates(A: sp.csr_matrix, sym: bool) -> dict:
     """Lanczos/Arnoldi estimates on the Jacobi-scaled operator D^-1/2 A D^-1/2 (sym) or D^-1 A."""
@@ -372,7 +393,8 @@ def hints(r: dict) -> list[str]:
             h.append(f"{det} detector finds {len(dd['blocks'])} contiguous blocks: {desc}; "
                      f"{dd['cross_fraction_of_offdiag']:.1%} of the off-diagonal entries couple blocks "
                      "-> block preconditioning (split: + PETSc fieldsplit / hypre blocks: / MueLu Teko) "
-                     "is an option, as is monolithic AMG")
+                     "is an option, as is monolithic AMG; the boundary is approximate (see blocks.candidate_splits"
+                     " zoom, sma-tools split-stats)")
     ratio = dg.get("diag_ratio_max_min")
     if ratio and ratio > 1e6:
         h.append(f"diagonal varies by {ratio:.1e}: strong coefficient jumps/anisotropy -> strength "

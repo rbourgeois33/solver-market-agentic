@@ -37,6 +37,35 @@ def cmd_analyze(a):
     print(f"full report: {out}")
 
 
+def cmd_split_stats(a):
+    """Exact per-block statistics of one split (e.g. to check a boundary read in the analysis zoom)."""
+    import json
+    from pathlib import Path
+    from .analyze import block_stats
+    from .csr_io import read_csr
+    csr = Path(a.system) / "A.csr" if Path(a.system).is_dir() else Path(a.system)
+    if a.deck:
+        from . import deck as deckmod
+        sp = deckmod.load(a.deck).get("split") or {}
+        if not sp:
+            raise SystemExit(f"{a.deck} has no split:")
+        names = list(sp)
+        at = [r[0] for r in list(sp.values())[1:]]
+    else:
+        at = [int(x) for x in a.at.split(",")]
+        names = None
+    A = read_csr(csr, mmap=False)
+    r = block_stats(A, at)
+    if names:
+        old = [b["name"] for b in r["blocks"]]
+        ren = dict(zip(old, names))
+        for b in r["blocks"]:
+            b["name"] = ren[b["name"]]
+        for c in r["coupling"]:
+            c["from"], c["to"] = ren[c["from"]], ren[c["to"]]
+    print(json.dumps(r, indent=1))
+
+
 def _campaign(a):
     import os
     from .campaign_state import Campaign
@@ -159,6 +188,13 @@ def main(argv=None):
     s.add_argument("--out", help="json report path (default: analysis.json next to A.csr)")
     s.add_argument("--force", action="store_true", help="analyse even if the report matches this A.csr")
     s.set_defaults(func=cmd_analyze)
+
+    s = sub.add_parser("split-stats", help="exact per-block statistics of a split (contiguous row blocks)")
+    s.add_argument("system", help="system directory (or its A.csr)")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--at", help="first row of each block after the first, e.g. 9000 or 9000,10500")
+    g.add_argument("--deck", help="a deck with split: (its names are used)")
+    s.set_defaults(func=cmd_split_stats)
 
     s = sub.add_parser("campaign-init", help="create a campaign directory")
     s.add_argument("dir")
