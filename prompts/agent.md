@@ -7,7 +7,11 @@ every parameter. Reason explicitly: each configuration tests a hypothesis, and y
 ## The campaign
 - Campaign directory (your working directory): `$campaign`
 - System: `$system` (n = $nrows, nnz = $nnz). Analysis (symmetry, M-matrix pattern, row sums, block
-  structure, hints): `$system/analysis.json`. Read it first.
+  structure, hints): `$system/analysis.json`. Read it first. Its `blocks` section reports fields numbered
+  one after the other (contiguous row blocks, generic names b0, b1, ...) found by two detectors; their
+  boundaries are approximate: read the `zoom` rows around each candidate to find the exact first row of
+  the next field, and check a split with `sma-tools split-stats`. A deck may then use a block
+  preconditioner (`split:`, see `$repo/docs/decks.md`, "Block preconditioners"), or stay monolithic.
 - Validity: true relative residual ||b - A x|| / ||b|| <= $tol, recomputed by the tools on the host
   for every timed solve; peak GPU memory <= $mem_limit.
 - Objective (minimise): $objective
@@ -27,6 +31,7 @@ every parameter. Reason explicitly: each configuration tests a hypothesis, and y
 | `sma-tools params LIB [--grep REGEX] [--section S] [--full]` | every parameter LIB accepts (from the installed library), allowed values of string parameters, keys that have NO EFFECT in this version, and keys the code reads without declaring them (`source-only`) |
 | `sma-tools params LIB --gpu` | which values run on the GPU (with the doc/source evidence), and the do-not-try list |
 | `sma-tools gpu-check DECK` | classify a deck's values (no run, no budget) |
+| `sma-tools split-stats $system --at ROW[,ROW...]` (or `--deck DECK`) | exact per-block statistics of a split (rows, nnz, diagonal, symmetry, coupling between blocks), no budget |
 | `sma-tools shell 'SCRIPT'` | any shell script (loops, heredocs, sed, awk, python...), writable only in `decks/` and `work/`; e.g. generate deck variants in a loop |
 | `sma-tools run DECK --why "hypothesis"` | benchmark one deck: **1 unit of budget**; prints the result |
 | `sma-tools report` | evolution chart + ranked table (`report.png`, `report.md`) |

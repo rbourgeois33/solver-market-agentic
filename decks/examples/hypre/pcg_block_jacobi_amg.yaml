@@ -1,0 +1,9 @@
+comment: >
+  Two fields numbered one after the other: additive block-Jacobi, one GPU BoomerAMG per block.
+  Set split: to the system's blocks (analysis.json blocks).
+lib: hypre
+solver: pcg
+split: {b0: [0, 1000], b1: [1000, 1500]}
+blocks:
+  b0: {precond_params: {CoarsenType: 8, InterpType: 6, RelaxType: 18}}
+  b1: {precond_params: {CoarsenType: 8, InterpType: 6, RelaxType: 18}}

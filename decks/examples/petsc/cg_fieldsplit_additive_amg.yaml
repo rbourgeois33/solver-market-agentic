@@ -1,0 +1,19 @@
+comment: >
+  Two fields numbered one after the other: additive fieldsplit, one GAMG per field.
+  Set split: to the system's blocks (analysis.json blocks). (This PETSc is built without hypre.)
+lib: petsc
+solver: cg
+split: {b0: [0, 1000], b1: [1000, 1500]}
+precond_params:
+  pc_type: fieldsplit
+  pc_fieldsplit_type: additive
+  fieldsplit_b0_ksp_type: preonly
+  fieldsplit_b0_pc_type: gamg
+  fieldsplit_b0_mg_levels_ksp_type: chebyshev
+  fieldsplit_b0_mg_levels_pc_type: jacobi
+  fieldsplit_b1_ksp_type: preonly
+  fieldsplit_b1_pc_type: gamg
+  fieldsplit_b1_mg_levels_ksp_type: chebyshev
+  fieldsplit_b1_mg_levels_pc_type: jacobi
+backend_params:
+  mat_type: aijkokkos

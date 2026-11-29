@@ -38,6 +38,57 @@ MueLu `"half precision": true` is handled by the driver, not by MueLu (upstream 
 adapter implements it; `CreateTpetraPreconditioner` accepts and ignores it): float copy of A, MueLu
 hierarchy in float, applied in the double-precision Belos solve. The float copy counts in the setup time.
 
+## Block preconditioners (`split:`)
+
+When the system is made of fields numbered one after the other (e.g. two unknown types), a deck can
+precondition each contiguous row block on its own. `split:` maps block names (yours: letters and digits)
+to row ranges `[start, end]` (end excluded), in row order, covering every row. The system's
+`analysis.json` (`blocks`) proposes candidates (approximate: use its `zoom` and `sma-tools split-stats`
+to fix the exact boundary). The library keys stay native:
+
+```yaml
+# PETSc: PCFIELDSPLIT, one IS per split name (the driver sets them), options fieldsplit_<name>_...
+lib: petsc
+solver: cg
+split: {a: [0, 2332800], b: [2332800, 2827009]}
+precond_params:
+  pc_type: fieldsplit
+  pc_fieldsplit_type: additive          # multiplicative, symmetric_multiplicative, schur
+  fieldsplit_a_ksp_type: preonly
+  fieldsplit_a_pc_type: gamg
+  fieldsplit_b_ksp_type: preonly
+  fieldsplit_b_pc_type: gamg            # this PETSc is built without hypre (use lib: hypre for BoomerAMG)
+```
+```yaml
+# hypre: additive block-Jacobi, one BoomerAMG per block (its own HYPRE_BoomerAMGSet<Name> keys)
+lib: hypre
+solver: pcg
+split: {a: [0, 2332800], b: [2332800, 2827009]}
+blocks:
+  a: {precond_params: {CoarsenType: 8, InterpType: 6, RelaxType: 18}}
+  b: {precond_params: {CoarsenType: 8, InterpType: 14, RelaxType: 18}}
+```
+```yaml
+# MueLu: Teko block preconditioner (Stratimikos ParameterList: inverse library, blocks numbered from 1
+# in split order); "Type: MueLu" entries take MueLu ParameterList keys
+lib: muelu
+solver: Pseudoblock CG
+split: {a: [0, 2332800], b: [2332800, 2827009]}
+precond_params:
+  Inverse Type: BJ
+  Inverse Factory Library:
+    BJ: {Type: Block Jacobi, Inverse Type 1: A, Inverse Type 2: B}
+    A: {Type: MueLu, "smoother: type": CHEBYSHEV}
+    B: {Type: MueLu, "smoother: type": CHEBYSHEV}
+```
+- The off-diagonal blocks are ignored by additive / Jacobi forms and used by multiplicative / Gauss-Seidel /
+  Schur forms (library-dependent). A symmetric Krylov method (CG) needs a symmetric form.
+- GPU rules apply inside every block (prefixes `fieldsplit_<name>_` are seen through; hypre per-block and
+  MueLu per-inverse parameters are checked like whole-matrix ones). PETSc's fieldsplit extracts the
+  sub-matrices on the host during setup: allowed when k = 0, refused when k > 0. hypre extracts the blocks
+  from the CSR in the driver, inside the timed setup.
+- `result.json` gets `blocks`: per block, its preconditioner, levels, rows and nnz per level, complexities.
+
 Stopping: the campaign `--tol` is on the TRUE relative residual ||b-Ax||/||b||, recomputed by the
 driver. If the deck gives no internal tolerance, the campaign tolerance is used for the library's
 own test; a deck may change it (e.g. a tighter internal tol) to make the true residual pass.

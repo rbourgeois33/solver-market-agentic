@@ -1,0 +1,12 @@
+comment: >
+  Two fields numbered one after the other: Teko block Jacobi, one MueLu hierarchy per block.
+  Set split: to the system's blocks (analysis.json blocks).
+lib: muelu
+solver: Pseudoblock CG
+split: {b0: [0, 1000], b1: [1000, 1500]}
+precond_params:
+  Inverse Type: BJ
+  Inverse Factory Library:
+    BJ: {Type: Block Jacobi, Inverse Type 1: M0, Inverse Type 2: M1}
+    M0: {Type: MueLu, "smoother: type": CHEBYSHEV, "aggregation: coloring algorithm": "mis2 aggregation"}
+    M1: {Type: MueLu, "smoother: type": CHEBYSHEV, "aggregation: coloring algorithm": "mis2 aggregation"}
