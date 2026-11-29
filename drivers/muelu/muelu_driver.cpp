@@ -6,6 +6,10 @@
 // Stratimikos adapter (Thyra_MueLuPreconditionerFactory_def.hpp), which CreateTpetraPreconditioner
 // does not use (it accepts the key and ignores it). The driver does what that adapter does: float
 // copy of A, MueLu hierarchy in float, applied inside the double-precision Krylov (HalfPrecOp).
+// Split (request key "split", deck split:): Teko block preconditioner built from the Stratimikos-style
+// ParameterList in muelu_xml ("Inverse Type" + "Inverse Factory Library"; inverses of Type MueLu use the
+// MueLu Stratimikos adapter, which also implements "half precision"), on a Teko BlockedTpetraOperator
+// made of the contiguous row blocks; applied as a monolithic Tpetra operator inside the same Belos solve.
 #include <BelosLinearProblem.hpp>
 #include <BelosSolverFactory.hpp>
 #include <BelosTpetraAdapter.hpp>
@@ -22,6 +26,11 @@
 #include <Tpetra_CrsMatrix.hpp>
 #include <Tpetra_MultiVector.hpp>
 #include <Trilinos_version.h>
+#include <Stratimikos_DefaultLinearSolverBuilder.hpp>
+#include <Stratimikos_MueLuHelpers.hpp>
+#include <Teko_BlockedTpetraOperator.hpp>
+#include <Teko_InverseLibrary.hpp>
+#include <Teko_TpetraInverseFactoryOperator.hpp>
 
 #include "sma_common.hpp"
 
@@ -141,6 +150,7 @@ struct MueLuDriver {
     auto belos_params = Teuchos::getParametersFromXmlFile(rq.need("belos_xml"));
     auto muelu_xml = rq.need("muelu_xml");
     std::string side = rq.get("prec_side", solver_name.find("CG") != std::string::npos ? "left" : "right");
+    std::vector<Block> split = read_split(rq, hA.nrows);
 
     RunStats st;
     Measure m(rq);
@@ -166,12 +176,30 @@ struct MueLuDriver {
     auto setup = [&] {
       // Fresh copy each time: MueLu may annotate/modify the parameter list it is given.
       auto muelu_params = Teuchos::getParametersFromXmlFile(muelu_xml);
-      half = muelu_params->isParameter("half precision") && muelu_params->get<bool>("half precision");
-      if (muelu_params->isParameter("half precision")) muelu_params->remove("half precision");
+      half = !split.empty() ? false
+                            : muelu_params->isParameter("half precision") && muelu_params->get<bool>("half precision");
+      if (split.empty() && muelu_params->isParameter("half precision")) muelu_params->remove("half precision");
       X->putScalar(0.0);
       Kokkos::fence();
       double t0 = now();
-      if (half) {  // the float copy of A is part of the setup (as in the Stratimikos adapter)
+      if (!split.empty()) {  // Teko on the contiguous blocks (block maps and sub-matrices: part of the setup)
+        std::vector<std::vector<GO>> vars(split.size());
+        for (size_t b = 0; b < split.size(); ++b)
+          for (int64_t g = split[b].start; g < split[b].end; ++g) vars[b].push_back((GO)g);
+        Teuchos::RCP<const op_t> Ac = A;
+        auto blockedA = Teuchos::rcp(new Teko::TpetraHelpers::BlockedTpetraOperator(vars, Ac));
+        auto builder = Teuchos::rcp(new Stratimikos::DefaultLinearSolverBuilder);
+        if (!builder->getValidParameters()->sublist("Preconditioner Types").isParameter("MueLu"))
+          Stratimikos::enableMueLu<SC, LO, GO, NO>(*builder);
+        if (!muelu_params->isParameter("Inverse Type") || !muelu_params->isSublist("Inverse Factory Library"))
+          throw std::runtime_error("block deck: precond_params needs \"Inverse Type\" and \"Inverse Factory Library\"");
+        auto lib = Teko::InverseLibrary::buildFromParameterList(muelu_params->sublist("Inverse Factory Library"), builder);
+        auto inv = lib->getInverseFactory(muelu_params->get<std::string>("Inverse Type"));
+        if (inv.is_null()) throw std::runtime_error("Teko: unknown \"Inverse Type\"");
+        auto teko = Teuchos::rcp(new Teko::TpetraHelpers::InverseFactoryOperator(inv));
+        teko->buildInverseOperator(Teuchos::rcp_implicit_cast<const op_t>(blockedA));
+        precOp = teko;
+      } else if (half) {  // the float copy of A is part of the setup (as in the Stratimikos adapter)
         Teuchos::RCP<opf_t> Af = A->convert<SCf>();
         precf = MueLu::CreateTpetraPreconditioner(Af, *muelu_params);
         precOp = Teuchos::rcp(new HalfPrecOp(precf));
@@ -207,7 +235,16 @@ struct MueLuDriver {
       st.lib_converged = ret == Belos::Converged;
       st.relres_true.push_back(true_relres(hA, x_host(), hb));
       if (first) {
-        if (half) complexities(*precf->GetHierarchy(), st);
+        if (!split.empty()) {  // Teko owns the per-block hierarchies: only the blocks are reported
+          for (const Block& bl : split) {
+            BlockStats bs;
+            bs.name = bl.name;
+            bs.start = bl.start;
+            bs.end = bl.end;
+            bs.precond = "Teko";
+            st.blocks.push_back(bs);
+          }
+        } else if (half) complexities(*precf->GetHierarchy(), st);
         else complexities(*prec->GetHierarchy(), st);
         first = false;
       }
