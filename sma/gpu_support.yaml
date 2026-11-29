@@ -48,7 +48,7 @@ petsc:
       otherwise: host_only
       source: "PETSc GPU roadmap: Vec status SUPPORTED for CUDA and Kokkos"
     pc_type:
-      gpu: [none, jacobi, pbjacobi, vpbjacobi, gamg, mg]
+      gpu: [none, jacobi, pbjacobi, vpbjacobi, gamg, mg, hypre]
       host_only: [sor, eisenstat]
       factor: [ilu, icc, lu, cholesky]   # gpu only with <prefix>pc_factor_mat_solver_type in factor_gpu_solvers
       otherwise: unknown
@@ -61,6 +61,19 @@ petsc:
       source: "these KSP implementations use only Vec/Mat operations (src/ksp/ksp/impls/*), which run on the device for VECKOKKOS / MATAIJKOKKOS (gpu_roadmap); small dense Hessenberg/least-squares work stays on the host by design"
   factor_gpu_solvers: [kokkos, cusparse]
   exempt_prefix: "mg_coarse_"
+  # PCHYPRE (pc_type hypre, pc_hypre_type boomeramg): PETSc option names -> hypre numbers (position in
+  # PETSc's name table), then the hypre rules above. relax_type_coarse is the coarsest level: exempt.
+  pchypre:
+    source: "petsc-3.26.1 src/ksp/pc/impls/hypre/impl/ihypre.c:978-983 (name tables, index = hypre value), :1171-1309 (options)"
+    exempt: [pc_hypre_boomeramg_relax_type_coarse]
+    options:
+      pc_hypre_boomeramg_coarsen_type: {hypre: CoarsenType, names: [CLJP, Ruge-Stueben, "", modifiedRuge-Stueben, "", "", Falgout, "", PMIS, "", HMIS]}
+      pc_hypre_boomeramg_relax_type_all: {hypre: RelaxType, names: &relax [Jacobi, sequential-Gauss-Seidel, seqboundary-Gauss-Seidel, SOR/Jacobi, backward-SOR/Jacobi, "", symmetric-SOR/Jacobi, "", l1scaled-SOR/Jacobi, Gaussian-elimination, "", "", "", l1-Gauss-Seidel, backward-l1-Gauss-Seidel, CG, Chebyshev, FCF-Jacobi, l1scaled-Jacobi]}
+      pc_hypre_boomeramg_relax_type_down: {hypre: RelaxType, names: *relax}
+      pc_hypre_boomeramg_relax_type_up: {hypre: RelaxType, names: *relax}
+      pc_hypre_boomeramg_interp_type: {hypre: InterpType, names: [classical, "", "", direct, multipass, multipass-wts, ext+i, ext+i-cc, standard, standard-wts, block, block-wtd, FF, FF1, ext, ad-wts, ext-mm, ext+i-mm, ext+e-mm]}
+      pc_hypre_boomeramg_agg_interptype: {hypre: AggInterpType}   # integer = hypre value
+    defaults_note: "on device matrices PETSc picks GPU defaults (ihypre.c:320-332: coarsen 8 PMIS, interp 6, relax 18, agg interp 7)"
 
 muelu:
   # Evaluated on EFFECTIVE values (MueLu / Ifpack2 defaults included), per smoother definition
@@ -119,8 +132,8 @@ setup_rules:
 # (decision 2026-11-27: the agent gets no results from earlier campaigns).
   petsc:
     pc_type:
-      host_only: [fieldsplit]
-      source: "petsc-3.26.1 src/ksp/pc/impls/fieldsplit/fieldsplit.c:705-765 PCSetUp_FieldSplit extracts each split with MatCreateSubMatrix; neither MatSetOps_SeqAIJKokkos (src/mat/impls/aij/seq/kokkos/aijkok.kokkos.cxx) nor aijcusparse.cu define createsubmatrix, so the inherited host MatCreateSubMatrix_SeqAIJ (src/mat/impls/aij/seq/aij.c:2382) runs. The sub-solvers' apply stays on the GPU."
+      host_only: [fieldsplit, hypre]
+      source: "fieldsplit: petsc-3.26.1 src/ksp/pc/impls/fieldsplit/fieldsplit.c:705-765 PCSetUp_FieldSplit extracts each split with MatCreateSubMatrix; neither MatSetOps_SeqAIJKokkos (src/mat/impls/aij/seq/kokkos/aijkok.kokkos.cxx) nor aijcusparse.cu define createsubmatrix, so the inherited host MatCreateSubMatrix_SeqAIJ (src/mat/impls/aij/seq/aij.c:2382) runs. The sub-solvers' apply stays on the GPU. hypre: PCSetUp_HYPRE converts the matrix with MatConvert_AIJ_HYPRE (src/mat/impls/hypre/mhypre.c:603-700), whose COO pattern comes from the host CSR (MatSeqAIJGetCOO_Private, :669); only the values are copied on the device; BoomerAMG setup and apply then run on the GPU (hypre +cuda)."
 
 do_not_try:
   muelu:

@@ -113,3 +113,25 @@ def test_translate_muelu_split(tmp_path):
     f = D.translate(v(MUELU), 1e-6, tmp_path)
     assert f["split"].endswith("split.txt")
     assert 'name="Inverse Factory Library"' in (tmp_path / "muelu.xml").read_text()
+
+
+def test_pchypre_rules():
+    d = v({"lib": "petsc", "solver": "cg", "split": {"P0": [0, 10], "P1": [10, 15]},
+           "precond_params": {"pc_type": "fieldsplit",
+                              "fieldsplit_P0_pc_type": "hypre", "fieldsplit_P0_pc_hypre_type": "boomeramg",
+                              "fieldsplit_P0_pc_hypre_boomeramg_coarsen_type": "PMIS",
+                              "fieldsplit_P0_pc_hypre_boomeramg_relax_type_all": "l1scaled-Jacobi",
+                              "fieldsplit_P0_pc_hypre_boomeramg_interp_type": "ext+i",
+                              "fieldsplit_P1_pc_type": "hypre",
+                              "fieldsplit_P1_pc_hypre_boomeramg_coarsen_type": "Falgout",
+                              "fieldsplit_P1_pc_hypre_boomeramg_relax_type_coarse": "Gaussian-elimination",
+                              "fieldsplit_P1_pc_hypre_boomeramg_agg_interptype": 6}})
+    f = {x["key"]: x["status"] for x in gpu.classify(d)}
+    assert f["fieldsplit_P0_pc_hypre_boomeramg_coarsen_type"] == "gpu"
+    assert f["fieldsplit_P0_pc_hypre_boomeramg_relax_type_all"] == "gpu"
+    assert f["fieldsplit_P0_pc_hypre_boomeramg_interp_type"] == "gpu"
+    assert f["fieldsplit_P1_pc_hypre_boomeramg_coarsen_type"] == "host_only"
+    assert f["fieldsplit_P1_pc_hypre_boomeramg_relax_type_coarse"] == "exempt"
+    assert f["fieldsplit_P0_pc_type"] == "host_setup_unmeasured"
+    assert f["fieldsplit_P1_pc_hypre_boomeramg_agg_interptype"] == "ruled_out"
+    assert any(x["key"] == "fieldsplit_P0_pc_type" for x in gpu.refused(d, setup_measured=True))

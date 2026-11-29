@@ -68,11 +68,26 @@ def _petsc(deck: dict) -> list[dict]:
     opts = {**deck.get("solver_params", {}), **deck.get("precond_params", {}), **deck.get("backend_params", {})}
     opts.setdefault("ksp_type", deck.get("solver"))
     out = []
+    H = R["pchypre"]
     for key, value in opts.items():
         split_prefix = _FIELDSPLIT.match(key).group(0)
         rest = key[len(split_prefix):]
-        if rest.startswith(R["exempt_prefix"]):
+        if rest.startswith(R["exempt_prefix"]) or rest in H["exempt"]:
             out.append(_f(key, value, "exempt", "coarsest level: host or GPU allowed"))
+            continue
+        if rest in H["options"]:  # BoomerAMG through PETSc: name -> hypre value -> hypre rule
+            o = H["options"][rest]
+            names = o.get("names")
+            try:
+                hv = names.index(str(value)) if names else int(value)
+            except ValueError:
+                out.append(_f(key, value, "unknown", H["source"], "not a PETSc name for this option"))
+                continue
+            f = _value_rule(key, hv, rules()["hypre"]["rules"][o["hypre"]])
+            f.update(value=value, note=f"hypre {o['hypre']} {hv}", source=f["source"] + "; " + H["source"])
+            if hv in rules().get("do_not_try", {}).get("hypre", {}).get(o["hypre"], []):
+                f.update(status="ruled_out", source="", note=DO_NOT_TRY)
+            out.append(f)
             continue
         m = re.match(r"^((?:mg_levels_(?:\d+_)?)?)(mat_type|vec_type|pc_type|ksp_type)$", rest)
         if not m:
