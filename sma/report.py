@@ -27,7 +27,9 @@ def _rows(c: Campaign):
             continue
         n += 1
         r = e["result"]
+        sp = e["deck"].get("split") or {}
         rows.append({"n": n, "id": e["id"], "lib": e["deck"]["lib"], "solver": e["deck"]["solver"],
+                     "split": " ".join(f"{k}[{a},{b})" for k, (a, b) in sp.items()) if sp else "monolithic",
                      "valid": e["valid"], "cost": e["cost"] if e["valid"] else None,
                      "its": r.get("iterations"), "setup": r.get("t_setup_median"),
                      "solve": r.get("t_solve_median"), "opcx": r.get("operator_complexity"),
@@ -132,12 +134,12 @@ def table(c: Campaign, rows: list[dict], out: Path, top: int = 15) -> None:
             b = min(v, key=lambda r: r["cost"])
             lines.append(f"| {LIB_LABEL[lib]} | {ms(b['cost'])} | {b['its']} | {b['n']} | [{b['id']}](runs/{b['id']}/deck.yaml) |")
     lines += ["", f"## Top {top} configurations", "",
-              "| rank | # | library | solver | cost (ms) | setup (ms) | solve (ms) | its | op cx | GPU mem (GB) | why |",
-              "|---|---|---|---|---|---|---|---|---|---|---|"]
+              "| rank | # | library | solver | split | cost (ms) | setup (ms) | solve (ms) | its | op cx | GPU mem (GB) | why |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for i, r in enumerate(sorted([r for r in rows if r["valid"]], key=lambda r: r["cost"])[:top], 1):
         mem = f"{r['mem'] / 2**30:.1f}" if r["mem"] else ""
         opcx = f"{r['opcx']:.2f}" if isinstance(r["opcx"], (int, float)) else ""
-        lines.append(f"| {i} | {r['n']} | {r['lib']} | {r['solver']} | {ms(r['cost'])} | {ms(r['setup'])} | "
+        lines.append(f"| {i} | {r['n']} | {r['lib']} | {r['solver']} | {r['split']} | {ms(r['cost'])} | {ms(r['setup'])} | "
                      f"{ms(r['solve'])} | {r['its']} | {opcx} | {mem} | {r['why'][:70]} |")
     lines += ["", "## Not valid", "", "| # | library | reason |", "|---|---|---|"]
     for r in rows:
@@ -145,9 +147,10 @@ def table(c: Campaign, rows: list[dict], out: Path, top: int = 15) -> None:
             reason = r["error"] or (f"true relres {r['relres']:.1e} > tol" if r["relres"] else "no result")
             lines.append(f"| {r['n']} | {r['lib']} | {reason.replace('|', '/')} |")
     lines += ["", "## All configurations (submission order)", "",
-              "| # | library | cost (ms) | its | id |", "|---|---|---|---|---|"]
+              "| # | library | split | cost (ms) | its | id |", "|---|---|---|---|---|---|"]
     link = lambda i: f"[{i}](runs/{i}/deck.yaml) ([result](runs/{i}/result.json))"
-    lines += [f"| {r['n']} | {r['lib']} | {ms(r['cost']) or 'not valid'} | {r['its']} | {link(r['id'])} |" for r in rows]
+    lines += [f"| {r['n']} | {r['lib']} | {r['split']} | {ms(r['cost']) or 'not valid'} | {r['its']} | {link(r['id'])} |"
+              for r in rows]
     out.write_text("\n".join(lines) + "\n")
 
 
