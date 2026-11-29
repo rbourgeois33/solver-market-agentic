@@ -293,6 +293,9 @@ int catalog(const std::string& dir) {
     scen.push_back("-ksp_type gmres -pc_type fieldsplit -pc_fieldsplit_type " + t +
                    " -fieldsplit_b0_ksp_type preonly -fieldsplit_b0_pc_type gamg"
                    " -fieldsplit_b1_ksp_type preonly -fieldsplit_b1_pc_type jacobi");
+  scen.push_back("-ksp_type cg -pc_type fieldsplit -pc_fieldsplit_type additive"
+                 " -fieldsplit_b0_ksp_type preonly -fieldsplit_b0_pc_type hypre"
+                 " -fieldsplit_b1_ksp_type preonly -fieldsplit_b1_pc_type gamg");
 
   PetscHelpPrintf = capture_help;
   std::ofstream out(dir + "/petsc_help.txt");
