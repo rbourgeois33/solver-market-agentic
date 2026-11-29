@@ -4,6 +4,10 @@
 //   solver_param  <Name> <value>   -> HYPRE_ParCSR<Solver>Set<Name>
 //   precond_param <Name> <value>   -> HYPRE_BoomerAMGSet<Name>   ("Name:k" for (value, k) setters)
 //   backend_param <Name> <value>   -> HYPRE_Set<Name> (global, e.g. SpGemmUseVendor)
+//   block_param <block> <Name> <value> -> HYPRE_BoomerAMGSet<Name> of that block's BoomerAMG
+// With a split (request key "split"): additive block-Jacobi preconditioner, one BoomerAMG per
+// diagonal block A_ii (built from the CSR at each setup, timed); blocks are contiguous row ranges, so
+// the block vectors are views at an offset of the Krylov vectors (no copies).
 #include <mpi.h>
 
 #include <functional>
@@ -125,8 +129,9 @@ struct Krylov {
     SMA_KRYLOV(X)
 #undef X
   }
-  void set_precond(HYPRE_Solver amg) {
-#define X(n, H) if (name == #n) HYPRE_ParCSR##H##SetPrecond(s, HYPRE_BoomerAMGSolve, HYPRE_BoomerAMGSetup, amg);
+  void set_precond(HYPRE_Solver p, HYPRE_PtrToParSolverFcn solve = HYPRE_BoomerAMGSolve,
+                   HYPRE_PtrToParSolverFcn setup = HYPRE_BoomerAMGSetup) {
+#define X(n, H) if (name == #n) HYPRE_ParCSR##H##SetPrecond(s, solve, setup, p);
     SMA_KRYLOV(X)
 #undef X
   }
@@ -160,6 +165,107 @@ struct Krylov {
   }
 };
 
+// ---------------------------------------------------------------- IJ matrix from a CSR (device)
+HYPRE_IJMatrix make_ij(HYPRE_Int n, const std::vector<HYPRE_Int>& ncols, const std::vector<HYPRE_Int>& cols,
+                       const std::vector<HYPRE_Real>& vals) {
+  std::vector<HYPRE_Int> rows(n);
+  for (HYPRE_Int i = 0; i < n; ++i) rows[i] = i;
+  size_t nnz = cols.size();
+  HYPRE_Int *d_ncols, *d_rows, *d_cols;
+  HYPRE_Real* d_vals;
+  cudaMalloc(&d_ncols, n * sizeof(HYPRE_Int));
+  cudaMalloc(&d_rows, n * sizeof(HYPRE_Int));
+  cudaMalloc(&d_cols, nnz * sizeof(HYPRE_Int));
+  cudaMalloc(&d_vals, nnz * sizeof(HYPRE_Real));
+  cudaMemcpy(d_ncols, ncols.data(), n * sizeof(HYPRE_Int), cudaMemcpyHostToDevice);
+  cudaMemcpy(d_rows, rows.data(), n * sizeof(HYPRE_Int), cudaMemcpyHostToDevice);
+  cudaMemcpy(d_cols, cols.data(), nnz * sizeof(HYPRE_Int), cudaMemcpyHostToDevice);
+  cudaMemcpy(d_vals, vals.data(), nnz * sizeof(HYPRE_Real), cudaMemcpyHostToDevice);
+  HYPRE_IJMatrix ij;
+  HYPRE_IJMatrixCreate(MPI_COMM_WORLD, 0, n - 1, 0, n - 1, &ij);
+  HYPRE_IJMatrixSetObjectType(ij, HYPRE_PARCSR);
+  HYPRE_IJMatrixInitialize_v2(ij, HYPRE_MEMORY_DEVICE);
+  check(HYPRE_IJMatrixSetValues(ij, n, d_ncols, d_rows, d_cols, d_vals), "IJMatrixSetValues");
+  check(HYPRE_IJMatrixAssemble(ij), "IJMatrixAssemble");
+  cudaDeviceSynchronize();
+  cudaFree(d_ncols); cudaFree(d_rows); cudaFree(d_cols); cudaFree(d_vals);
+  return ij;
+}
+
+// ---------------------------------------------------------------- additive block-Jacobi
+// z_i = AMG_i(r_i) for each contiguous block i (coupling blocks A_ij, i != j, are ignored), the
+// hypre counterpart of PETSc PCFIELDSPLIT additive with one BoomerAMG per split.
+struct BlockJacobi {
+  std::vector<Block> split;
+  std::vector<HYPRE_IJMatrix> ij;
+  std::vector<HYPRE_ParCSRMatrix> A;
+  std::vector<HYPRE_Solver> amg;
+  std::vector<hypre_ParVector*> r, z;  // shells: data pointer set at each call
+
+  // Diagonal blocks from the host CSR, renumbered from 0.
+  void build(const Csr& h) {
+    for (const Block& bl : split) {
+      HYPRE_Int nb = (HYPRE_Int)(bl.end - bl.start);
+      std::vector<HYPRE_Int> ncols(nb), cols;
+      std::vector<HYPRE_Real> vals;
+      for (int64_t i = bl.start; i < bl.end; ++i) {
+        HYPRE_Int c = 0;
+        for (int64_t k = h.rowptr[i]; k < h.rowptr[i + 1]; ++k) {
+          int64_t j = h.colind[k];
+          if (j < bl.start || j >= bl.end) continue;
+          cols.push_back((HYPRE_Int)(j - bl.start));
+          vals.push_back(h.values[k]);
+          ++c;
+        }
+        ncols[i - bl.start] = c;
+      }
+      HYPRE_IJMatrix m = make_ij(nb, ncols, cols, vals);
+      HYPRE_ParCSRMatrix pm;
+      HYPRE_IJMatrixGetObject(m, (void**)&pm);
+      ij.push_back(m);
+      A.push_back(pm);
+      HYPRE_BigInt part[2] = {0, (HYPRE_BigInt)nb};
+      for (auto* v : {&r, &z}) {
+        hypre_ParVector* pv = hypre_ParVectorCreate(MPI_COMM_WORLD, nb, part);
+        hypre_ParVectorInitializeShell(pv);
+        hypre_ParVectorSetDataOwner(pv, 0);
+        v->push_back(pv);
+      }
+    }
+  }
+  void views(HYPRE_ParVector rf, HYPRE_ParVector zf) {
+    HYPRE_Real* rd = hypre_VectorData(hypre_ParVectorLocalVector((hypre_ParVector*)rf));
+    HYPRE_Real* zd = hypre_VectorData(hypre_ParVectorLocalVector((hypre_ParVector*)zf));
+    for (size_t i = 0; i < split.size(); ++i) {
+      hypre_ParVectorSetData(r[i], rd + split[i].start);
+      hypre_ParVectorSetData(z[i], zd + split[i].start);
+    }
+  }
+  static HYPRE_Int setup(HYPRE_Solver self, HYPRE_ParCSRMatrix, HYPRE_ParVector b, HYPRE_ParVector x) {
+    auto* bj = (BlockJacobi*)self;
+    bj->views(b, x);
+    for (size_t i = 0; i < bj->split.size(); ++i) {
+      HYPRE_Int e = HYPRE_BoomerAMGSetup(bj->amg[i], bj->A[i], (HYPRE_ParVector)bj->r[i], (HYPRE_ParVector)bj->z[i]);
+      if (e) return e;
+    }
+    return 0;
+  }
+  static HYPRE_Int solve(HYPRE_Solver self, HYPRE_ParCSRMatrix, HYPRE_ParVector rr, HYPRE_ParVector zz) {
+    auto* bj = (BlockJacobi*)self;
+    bj->views(rr, zz);
+    for (size_t i = 0; i < bj->split.size(); ++i)
+      HYPRE_BoomerAMGSolve(bj->amg[i], bj->A[i], (HYPRE_ParVector)bj->r[i], (HYPRE_ParVector)bj->z[i]);
+    return 0;
+  }
+  void destroy() {
+    for (auto s : amg) HYPRE_BoomerAMGDestroy(s);
+    for (auto m : ij) HYPRE_IJMatrixDestroy(m);
+    for (auto* v : r) hypre_ParVectorDestroy(v);
+    for (auto* v : z) hypre_ParVectorDestroy(v);
+    amg.clear(); ij.clear(); A.clear(); r.clear(); z.clear();
+  }
+};
+
 struct HypreDriver {
   HYPRE_IJMatrix ijA = nullptr;
   HYPRE_IJVector ijb = nullptr, ijx = nullptr;
@@ -170,31 +276,24 @@ struct HypreDriver {
   void load(const Csr& h, const std::vector<double>& hb) {
     if (h.nrows > INT32_MAX || h.nnz > INT32_MAX) throw std::runtime_error("hypre built without int64");
     n = (HYPRE_Int)h.nrows;
-    // Device copies of the CSR in IJ form (ncols per row, row ids, col ids, values).
-    std::vector<HYPRE_Int> ncols(n), rows(n), cols(h.nnz);
-    for (HYPRE_Int i = 0; i < n; ++i) { rows[i] = i; ncols[i] = (HYPRE_Int)(h.rowptr[i + 1] - h.rowptr[i]); }
-    for (int64_t k = 0; k < h.nnz; ++k) cols[k] = (HYPRE_Int)h.colind[k];
-    HYPRE_Int *d_ncols, *d_rows, *d_cols;
-    HYPRE_Real *d_vals, *d_b, *d_zero;
-    cudaMalloc(&d_ncols, n * sizeof(HYPRE_Int));
+    // Device copies of the CSR in IJ form (ncols per row, col ids, values).
+    {
+      std::vector<HYPRE_Int> ncols(n), cols(h.nnz);
+      for (HYPRE_Int i = 0; i < n; ++i) ncols[i] = (HYPRE_Int)(h.rowptr[i + 1] - h.rowptr[i]);
+      for (int64_t k = 0; k < h.nnz; ++k) cols[k] = (HYPRE_Int)h.colind[k];
+      ijA = make_ij(n, ncols, cols, h.values);
+    }
+    HYPRE_IJMatrixGetObject(ijA, (void**)&A);
+    std::vector<HYPRE_Int> rows(n);
+    for (HYPRE_Int i = 0; i < n; ++i) rows[i] = i;
+    HYPRE_Int* d_rows;
+    HYPRE_Real *d_b, *d_zero;
     cudaMalloc(&d_rows, n * sizeof(HYPRE_Int));
-    cudaMalloc(&d_cols, h.nnz * sizeof(HYPRE_Int));
-    cudaMalloc(&d_vals, h.nnz * sizeof(HYPRE_Real));
     cudaMalloc(&d_b, n * sizeof(HYPRE_Real));
     cudaMalloc(&d_zero, n * sizeof(HYPRE_Real));
-    cudaMemcpy(d_ncols, ncols.data(), n * sizeof(HYPRE_Int), cudaMemcpyHostToDevice);
     cudaMemcpy(d_rows, rows.data(), n * sizeof(HYPRE_Int), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_cols, cols.data(), h.nnz * sizeof(HYPRE_Int), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_vals, h.values.data(), h.nnz * sizeof(HYPRE_Real), cudaMemcpyHostToDevice);
     cudaMemcpy(d_b, hb.data(), n * sizeof(HYPRE_Real), cudaMemcpyHostToDevice);
     cudaMemset(d_zero, 0, n * sizeof(HYPRE_Real));
-
-    HYPRE_IJMatrixCreate(MPI_COMM_WORLD, 0, n - 1, 0, n - 1, &ijA);
-    HYPRE_IJMatrixSetObjectType(ijA, HYPRE_PARCSR);
-    HYPRE_IJMatrixInitialize_v2(ijA, HYPRE_MEMORY_DEVICE);
-    check(HYPRE_IJMatrixSetValues(ijA, n, d_ncols, d_rows, d_cols, d_vals), "IJMatrixSetValues");
-    check(HYPRE_IJMatrixAssemble(ijA), "IJMatrixAssemble");
-    HYPRE_IJMatrixGetObject(ijA, (void**)&A);
 
     HYPRE_IJVectorCreate(MPI_COMM_WORLD, 0, n - 1, &ijb);
     HYPRE_IJVectorSetObjectType(ijb, HYPRE_PARCSR);
@@ -210,7 +309,7 @@ struct HypreDriver {
     HYPRE_IJVectorAssemble(ijx);
     HYPRE_IJVectorGetObject(ijx, (void**)&x);
     cudaDeviceSynchronize();
-    cudaFree(d_ncols); cudaFree(d_rows); cudaFree(d_cols); cudaFree(d_vals); cudaFree(d_b); cudaFree(d_zero);
+    cudaFree(d_rows); cudaFree(d_b); cudaFree(d_zero);
   }
 
   void zero_x() { HYPRE_ParVectorSetConstantValues(x, 0.0); }
@@ -231,7 +330,8 @@ struct HypreDriver {
     return hx;
   }
 
-  static void complexities(HYPRE_Solver amg, RunStats& st) {
+  template <class S>
+  static void complexities(HYPRE_Solver amg, S& st) {
     auto* data = (hypre_ParAMGData*)amg;
     int L = hypre_ParAMGDataNumLevels(data);
     hypre_ParCSRMatrix** As = hypre_ParAMGDataAArray(data);
@@ -266,6 +366,14 @@ struct HypreDriver {
         set_param(backend_table(), "backend", nullptr, c.key, c.value);
       }
 
+    BlockJacobi bj;
+    bj.split = read_split(rq, hA.nrows);
+    std::map<std::string, size_t> block_index;
+    for (size_t i = 0; i < bj.split.size(); ++i) block_index[bj.split[i].name] = i;
+    for (auto& c : cfg)
+      if (c.section == "block_param" && !block_index.count(c.block))
+        throw std::runtime_error("block_param for '" + c.block + "', which is not in the split");
+
     RunStats st;
     Measure m(rq);
     MemSampler mem;
@@ -276,25 +384,39 @@ struct HypreDriver {
     bool first = true;
     auto release = [&] {
       if (amg) { HYPRE_BoomerAMGDestroy(amg); amg = nullptr; }
+      bj.destroy();
       if (k) { k->destroy(); k.reset(); }
+    };
+    auto new_amg = [&](HYPRE_Solver& s) {
+      check(HYPRE_BoomerAMGCreate(&s), "BoomerAMGCreate");
+      HYPRE_BoomerAMGSetTol(s, 0.0);  // one V-cycle per application (override with MaxIter/Tol)
+      HYPRE_BoomerAMGSetMaxIter(s, 1);
     };
     auto setup = [&] {
       k = std::make_unique<Krylov>(Krylov{solver_name});
       k->create();
-      check(HYPRE_BoomerAMGCreate(&amg), "BoomerAMGCreate");
-      HYPRE_BoomerAMGSetTol(amg, 0.0);  // one V-cycle per application (override with MaxIter/Tol)
-      HYPRE_BoomerAMGSetMaxIter(amg, 1);
+      double t_blocks = 0;  // extraction of the diagonal blocks is part of the setup
+      if (bj.split.empty()) {
+        new_amg(amg);
+      } else {
+        double t = now();
+        bj.build(hA);
+        t_blocks = now() - t;
+        bj.amg.resize(bj.split.size());
+        for (auto& s : bj.amg) new_amg(s);
+      }
       for (auto& c : cfg) {
         if (c.section == "solver_param") k->set(c.key, c.value);
         if (c.section == "precond_param") set_amg_param(amg, c.key, c.value);
+        if (c.section == "block_param") set_amg_param(bj.amg[block_index[c.block]], c.key, c.value);
       }
-      k->set_precond(amg);
-      zero_x();
+      if (bj.split.empty()) k->set_precond(amg);
+      else k->set_precond((HYPRE_Solver)&bj, BlockJacobi::solve, BlockJacobi::setup);
       cudaDeviceSynchronize();
       double t0 = now();
       k->setup(A, b, x);
       cudaDeviceSynchronize();
-      return now() - t0;
+      return now() - t0 + t_blocks;
     };
     auto solve = [&](int i) {
       zero_x();
@@ -307,7 +429,19 @@ struct HypreDriver {
         st.iters_all.push_back(k->iters());
         st.lib_converged = k->converged();
         st.relres_true.push_back(true_relres(hA, x_host(), hb));
-        if (first) { complexities(amg, st); first = false; }
+        if (first) {
+          first = false;
+          if (amg) complexities(amg, st);
+          for (size_t b = 0; b < bj.split.size(); ++b) {
+            BlockStats bs;
+            bs.name = bj.split[b].name;
+            bs.start = bj.split[b].start;
+            bs.end = bj.split[b].end;
+            bs.precond = "BoomerAMG";
+            complexities(bj.amg[b], bs);
+            st.blocks.push_back(bs);
+          }
+        }
       }
       return tv;
     };

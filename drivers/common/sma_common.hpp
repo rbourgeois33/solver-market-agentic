@@ -199,9 +199,49 @@ inline Request read_request(const std::string& path) {
   return r;
 }
 
+// Contiguous row blocks of a split (deck `split:`): request key "split" = file of
+// "split <name> <start> <end>" lines, end excluded, in row order. Empty when the deck has no split.
+struct Block {
+  std::string name;
+  int64_t start = 0, end = 0;
+};
+
+inline std::vector<Block> read_split(const Request& rq, int64_t nrows) {
+  std::vector<Block> out;
+  std::string f = rq.get("split");
+  if (f.empty()) return out;
+  std::ifstream in(f);
+  if (!in) throw std::runtime_error("cannot open split file " + f);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream ss(line);
+    std::string tag;
+    Block b;
+    ss >> tag >> b.name >> b.start >> b.end;
+    if (tag != "split" || b.name.empty()) throw std::runtime_error("bad split line: " + line);
+    int64_t prev = out.empty() ? 0 : out.back().end;
+    if (b.start != prev || b.end <= b.start) throw std::runtime_error("split blocks must be contiguous, in row order: " + line);
+    out.push_back(b);
+  }
+  if (!out.empty() && out.back().end != nrows)
+    throw std::runtime_error("split does not cover all " + std::to_string(nrows) + " rows");
+  return out;
+}
+
+// Per-block hierarchy information (result.json "blocks": [{name, rows, ...}, ...]).
+struct BlockStats {
+  std::string name, precond;
+  int64_t start = 0, end = 0;
+  int levels = -1;
+  double op_complexity = NAN, grid_complexity = NAN;
+  std::vector<double> level_rows, level_nnz;
+};
+
 // "key value" config lines grouped by first word (used by the hypre driver).
 struct ConfigLine {
   std::string section, key, value;
+  std::string block;  // "block_param <block> <key> <value>" lines (hypre per-block parameters)
 };
 
 inline std::vector<ConfigLine> read_config_lines(const std::string& path) {
@@ -215,6 +255,7 @@ inline std::vector<ConfigLine> read_config_lines(const std::string& path) {
     ConfigLine c;
     ss >> c.section;
     if (c.section == "solver") { ss >> c.value; out.push_back(c); continue; }
+    if (c.section == "block_param") ss >> c.block;
     ss >> c.key >> c.value;
     out.push_back(c);
   }
@@ -290,6 +331,7 @@ struct RunStats {
   double op_complexity = NAN, grid_complexity = NAN;
   int levels = -1;
   std::vector<double> level_rows, level_nnz;  // per level, finest first (from the first timed solve)
+  std::vector<BlockStats> blocks;              // block preconditioners: one entry per block
   std::string error;
 };
 
@@ -315,6 +357,21 @@ inline void fill_result(Json& j, const Request& rq, const std::string& lib, cons
   j.num("operator_complexity", s.op_complexity).num("grid_complexity", s.grid_complexity);
   j.integer("levels", s.levels);
   j.vec("level_rows", s.level_rows).vec("level_nnz", s.level_nnz);
+  if (!s.blocks.empty()) {
+    std::string a = "[";
+    for (size_t i = 0; i < s.blocks.size(); ++i) {
+      const BlockStats& b = s.blocks[i];
+      Json o;
+      o.str("name", b.name).raw("rows", "[" + std::to_string(b.start) + "," + std::to_string(b.end) + "]");
+      o.str("precond", b.precond).integer("levels", b.levels);
+      o.num("operator_complexity", b.op_complexity).num("grid_complexity", b.grid_complexity);
+      o.vec("level_rows", b.level_rows).vec("level_nnz", b.level_nnz);
+      std::string d = o.dump();
+      for (char& c : d) if (c == '\n') c = ' ';
+      a += (i ? ", " : "") + d;
+    }
+    j.raw("blocks", a + "]");
+  }
   j.str("error", s.error);
 }
 

@@ -101,14 +101,27 @@ def _smoother_defs(pl: dict, where: str):
             found = True
             yield f"{where}smoother: {side}type", t, pl.get(f"smoother: {side}params", {}) or \
                 pl.get("smoother: params", {})
-    if not found and where == "":
+    if not found and not where.rstrip(" /").split(" / ")[-1].startswith("level "):
         yield "smoother: type (default)", rules()["muelu"]["smoother_type_default"], pl.get("smoother: params", {})
 
 
 def _muelu(deck: dict) -> list[dict]:
-    R = rules()["muelu"]
+    """MueLu ParameterList, or with a split the Teko inverse library: each entry of
+    "Inverse Factory Library" with Type MueLu is checked like a MueLu list."""
     pl = deck.get("precond_params", {})
-    levels = [("", pl)] + [(f"{k} / ", v) for k, v in pl.items() if k.startswith("level ") and isinstance(v, dict)]
+    if not deck.get("split"):
+        return _muelu_list(pl, "")
+    out = []
+    for name, sub in (pl.get("Inverse Factory Library") or {}).items():
+        if isinstance(sub, dict) and str(sub.get("Type", "")).lower() == "muelu":
+            out += _muelu_list({k: v for k, v in sub.items() if k != "Type"}, f"Inverse Factory Library / {name} / ")
+    return out
+
+
+def _muelu_list(pl: dict, where0: str) -> list[dict]:
+    R = rules()["muelu"]
+    levels = [(where0, pl)] + [(f"{where0}{k} / ", v) for k, v in pl.items()
+                               if k.startswith("level ") and isinstance(v, dict)]
     out = []
     for where, lv in levels:
         for loc, stype, params in _smoother_defs(lv, where):
@@ -128,7 +141,7 @@ def _muelu(deck: dict) -> list[dict]:
                 out.append(_f(f"{loc} / fact: type", ft, R["fact_types"].get(ft, "unknown"), R["fact_types_source"]))
     for k, v in pl.items():
         if k.startswith(R["exempt_prefix"]):
-            out.append(_f(k, v, "exempt", "coarsest level: host or GPU allowed"))
+            out.append(_f(where0 + k, v, "exempt", "coarsest level: host or GPU allowed"))
     return out
 
 
@@ -158,9 +171,14 @@ def _extra(deck: dict, setup_measured: bool) -> list[dict]:
         if r and v in r.get("host_only", []):
             out.append(_host_setup(loc, v, r, setup_measured))
     pl = deck.get("precond_params", {})
-    for k, r in R.get("setup_rules", {}).get(lib, {}).items():
-        if "default" in r and k not in pl and r["default"] in r.get("host_only", []):
-            out.append(_host_setup(f"{k} (default)", r["default"], r, setup_measured))
+    lists = [("", pl)]
+    if lib == "muelu" and deck.get("split"):  # one MueLu list per Teko inverse of Type MueLu
+        lists = [(f"Inverse Factory Library / {n} / ", x) for n, x in (pl.get("Inverse Factory Library") or {}).items()
+                 if isinstance(x, dict) and str(x.get("Type", "")).lower() == "muelu"]
+    for where, lp in lists:
+        for k, r in R.get("setup_rules", {}).get(lib, {}).items():
+            if "default" in r and k not in lp and r["default"] in r.get("host_only", []):
+                out.append(_host_setup(f"{where}{k} (default)", r["default"], r, setup_measured))
     return out
 
 

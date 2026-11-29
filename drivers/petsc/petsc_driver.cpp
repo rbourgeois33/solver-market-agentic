@@ -16,6 +16,31 @@ void ck(PetscErrorCode e, const char* what) {
   if (e) throw std::runtime_error(std::string("PETSc error in ") + what + " (code " + std::to_string(e) + ")");
 }
 
+// Levels of a PCGAMG / PCMG preconditioner, finest first. False if pc is not multigrid.
+bool mg_info(PC pc, int& levels, std::vector<double>& rows_out, std::vector<double>& nnz_out, double& gc_out,
+             double& oc_out) {
+  PetscBool is_mg = PETSC_FALSE;
+  PetscObjectTypeCompareAny((PetscObject)pc, &is_mg, PCGAMG, PCMG, "");
+  if (!is_mg) return false;
+  PetscInt L;
+  PCMGGetLevels(pc, &L);
+  levels = (int)L;
+  PetscReal gc, oc;
+  if (PCMGGetGridComplexity(pc, &gc, &oc) == 0) { gc_out = gc; oc_out = oc; }
+  for (PetscInt l = L - 1; l >= 0; --l) {  // PCMG numbers the coarsest level 0: report finest first
+    KSP lk;
+    Mat Al;
+    PetscInt rows;
+    MatInfo info;
+    if (PCMGGetSmoother(pc, l, &lk) || KSPGetOperators(lk, &Al, nullptr) || MatGetSize(Al, &rows, nullptr) ||
+        MatGetInfo(Al, MAT_GLOBAL_SUM, &info))
+      break;
+    rows_out.push_back((double)rows);
+    nnz_out.push_back(info.nz_used);
+  }
+  return true;
+}
+
 struct PetscDriver {
   std::map<std::string, Mat> mats;  // by mat_type
   std::vector<PetscInt> coo_i, coo_j;
@@ -78,6 +103,8 @@ struct PetscDriver {
       ck(VecRestoreArrayWrite(b, &p), "VecRestoreArrayWrite");
     }
 
+    // deck split: one IS per block, named like the deck (options fieldsplit_<name>_...)
+    std::vector<Block> split = read_split(rq, hA.nrows);
     RunStats st;
     Measure m(rq);
     std::string ksp_type, pc_type, reason_str;
@@ -97,6 +124,19 @@ struct PetscDriver {
       ck(KSPSetOperators(ksp, A, A), "KSPSetOperators");
       ck(KSPSetTolerances(ksp, tol, PETSC_CURRENT, PETSC_CURRENT, PETSC_CURRENT), "KSPSetTolerances");
       ck(KSPSetFromOptions(ksp), "KSPSetFromOptions");  // options override the default rtol
+      if (!split.empty()) {
+        PC pc0;
+        PetscBool is_fs = PETSC_FALSE;
+        ck(KSPGetPC(ksp, &pc0), "KSPGetPC");
+        PetscObjectTypeCompare((PetscObject)pc0, PCFIELDSPLIT, &is_fs);
+        if (!is_fs) throw std::runtime_error("deck has split: but pc_type is not fieldsplit");
+        for (const Block& bl : split) {
+          IS is;
+          ck(ISCreateStride(PETSC_COMM_WORLD, (PetscInt)(bl.end - bl.start), (PetscInt)bl.start, 1, &is), "ISCreateStride");
+          ck(PCFieldSplitSetIS(pc0, bl.name.c_str(), is), "PCFieldSplitSetIS");
+          ISDestroy(&is);
+        }
+      }
       ck(VecSet(x, 0.0), "VecSet");
       cudaDeviceSynchronize();
       double t0 = now();
@@ -134,24 +174,25 @@ struct PetscDriver {
         PCGetType(pc, &pt);
         ksp_type = kt;
         pc_type = pt;
-        PetscBool is_mg = PETSC_FALSE;
-        PetscObjectTypeCompareAny((PetscObject)pc, &is_mg, PCGAMG, PCMG, "");
-        if (is_mg) {
-          PetscInt L;
-          PCMGGetLevels(pc, &L);
-          st.levels = (int)L;
-          PetscReal gc, oc;
-          if (PCMGGetGridComplexity(pc, &gc, &oc) == 0) { st.grid_complexity = gc; st.op_complexity = oc; }
-          for (PetscInt l = L - 1; l >= 0; --l) {  // PCMG numbers the coarsest level 0: report finest first
-            KSP lk;
-            Mat Al;
-            PetscInt rows;
-            MatInfo info;
-            if (PCMGGetSmoother(pc, l, &lk) || KSPGetOperators(lk, &Al, nullptr) || MatGetSize(Al, &rows, nullptr) ||
-                MatGetInfo(Al, MAT_GLOBAL_SUM, &info))
-              break;
-            st.level_rows.push_back((double)rows);
-            st.level_nnz.push_back(info.nz_used);
+        mg_info(pc, st.levels, st.level_rows, st.level_nnz, st.grid_complexity, st.op_complexity);
+        if (!split.empty()) {  // per-split sub-preconditioner hierarchies
+          PetscInt nsub = 0;
+          KSP* sub = nullptr;
+          if (PCFieldSplitGetSubKSP(pc, &nsub, &sub) == 0) {
+            for (PetscInt i = 0; i < nsub && i < (PetscInt)split.size(); ++i) {
+              BlockStats bs;
+              bs.name = split[i].name;
+              bs.start = split[i].start;
+              bs.end = split[i].end;
+              PC spc;
+              PCType spt;
+              KSPGetPC(sub[i], &spc);
+              PCGetType(spc, &spt);
+              bs.precond = spt;
+              mg_info(spc, bs.levels, bs.level_rows, bs.level_nnz, bs.grid_complexity, bs.op_complexity);
+              st.blocks.push_back(bs);
+            }
+            PetscFree(sub);
           }
         }
       }
@@ -246,6 +287,12 @@ int catalog(const std::string& dir) {
       for (std::string lp : {"jacobi", "pbjacobi", "sor", "bjacobi"})
         scen.push_back("-ksp_type cg -pc_type gamg -pc_gamg_type " + g + " -mg_levels_ksp_type " + lk +
                        " -mg_levels_pc_type " + lp);
+  // fieldsplit (2 contiguous blocks named b0, b1; the IS are set below), every composition type
+  const size_t first_fs = scen.size();
+  for (std::string t : {"additive", "multiplicative", "symmetric_multiplicative", "schur"})
+    scen.push_back("-ksp_type gmres -pc_type fieldsplit -pc_fieldsplit_type " + t +
+                   " -fieldsplit_b0_ksp_type preonly -fieldsplit_b0_pc_type gamg"
+                   " -fieldsplit_b1_ksp_type preonly -fieldsplit_b1_pc_type jacobi");
 
   PetscHelpPrintf = capture_help;
   std::ofstream out(dir + "/petsc_help.txt");
@@ -266,6 +313,16 @@ int catalog(const std::string& dir) {
       ck(KSPSetOptionsPrefix(ksp, pre.c_str()), "KSPSetOptionsPrefix");
       ck(KSPSetOperators(ksp, A, A), "KSPSetOperators");
       ck(KSPSetFromOptions(ksp), "KSPSetFromOptions");
+      if (i >= first_fs) {
+        PC pc;
+        ck(KSPGetPC(ksp, &pc), "KSPGetPC");
+        for (int b = 0; b < 2; ++b) {
+          IS is;
+          ck(ISCreateStride(PETSC_COMM_WORLD, N / 2, b * (N / 2), 1, &is), "ISCreateStride");
+          ck(PCFieldSplitSetIS(pc, ("b" + std::to_string(b)).c_str(), is), "PCFieldSplitSetIS");
+          ISDestroy(&is);
+        }
+      }
       ck(KSPSetUp(ksp), "KSPSetUp");
       ++ok;
     } catch (std::exception& e) {

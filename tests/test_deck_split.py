@@ -90,3 +90,26 @@ def test_amg_family_blocks():
     d = copy.deepcopy(PETSC); d["precond_params"]["fieldsplit_P0_pc_type"] = "gamg"
     assert amg_family(v(d)) == "aggregation"
     assert amg_family(v(HYPRE)) == "classical"
+
+
+MUELU = {"lib": "muelu", "solver": "Pseudoblock CG", "split": {"a": [0, 10], "b": [10, 15]},
+         "precond_params": {"Inverse Type": "BJ", "Inverse Factory Library": {
+             "BJ": {"Type": "Block Jacobi", "Inverse Type 1": "ML1", "Inverse Type 2": "ML2"},
+             "ML1": {"Type": "MueLu", "smoother: type": "CHEBYSHEV", "aggregation: coloring algorithm": "mis2 aggregation"},
+             "ML2": {"Type": "MueLu", "smoother: type": "RELAXATION",
+                     "smoother: params": {"relaxation: type": "Symmetric Gauss-Seidel"}}}}}
+
+
+def test_gpu_rules_muelu_teko():
+    d = v(MUELU)
+    bad = {x["key"]: x["status"] for x in gpu.refused(d)}
+    assert bad == {"Inverse Factory Library / ML2 / smoother: type / relaxation: type": "host_only"}
+    hs = {x["key"] for x in gpu.refused(d, setup_measured=True)}
+    assert "Inverse Factory Library / ML2 / aggregation: coloring algorithm (default)" in hs
+    assert not any("ML1" in k and "coloring" in k for k in hs)
+
+
+def test_translate_muelu_split(tmp_path):
+    f = D.translate(v(MUELU), 1e-6, tmp_path)
+    assert f["split"].endswith("split.txt")
+    assert 'name="Inverse Factory Library"' in (tmp_path / "muelu.xml").read_text()

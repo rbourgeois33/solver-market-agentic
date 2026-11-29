@@ -213,6 +213,8 @@ OPT = re.compile(r"^\s*-(s\d+_)(\S+) <(.*?)>: (.*)$")
 
 
 def _norm(name: str) -> str:
+    """Generic option name: level numbers and split names (the catalogue's b0/b1) become placeholders."""
+    name = re.sub(r"fieldsplit_b\d+_", "fieldsplit_<name>_", name)
     return re.sub(r"mg_levels_\d+_", "mg_levels_", name)
 
 
