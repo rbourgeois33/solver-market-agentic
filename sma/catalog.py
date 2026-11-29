@@ -18,6 +18,7 @@ into $SMA_WORK/share/sma/src/<lib>-<version>/ for the agent to read offline.
 from __future__ import annotations
 
 import json
+import shutil
 import os
 import re
 import shlex
@@ -39,7 +40,8 @@ def src_dir() -> Path:
 # ------------------------------------------------------------------ library sources (offline docs)
 # Extracted from the spack source cache (the exact versions built), for the agent to read:
 # user guides, parameter lists and implementation. Trilinos: only the packages used here.
-SRC_MEMBERS = {"trilinos": ["packages/muelu/", "packages/ifpack2/", "packages/belos/", "packages/amesos2/"]}
+SRC_MEMBERS = {"trilinos": ["packages/muelu/", "packages/ifpack2/", "packages/belos/", "packages/amesos2/",
+                            "packages/teko/", "packages/stratimikos/"]}
 
 
 def _pinned() -> dict[str, tuple[str, str]]:
@@ -60,13 +62,14 @@ def extract_sources() -> None:
     cache = Path(os.environ.get("SPACK_USER_CONFIG_PATH", sma_work() / "spack-user")) / "source-cache" / "_source-cache" / "archive"
     for lib, (ver, sha) in _pinned().items():
         dest = src_dir() / f"{lib}-{ver}"
-        if dest.exists():
+        keep = SRC_MEMBERS.get(lib)
+        marker = dest / ".sma_members"   # what was extracted: re-extract when SRC_MEMBERS changes
+        if dest.exists() and (not keep or (marker.exists() and marker.read_text().split() == keep)):
             continue
         tgz = cache / sha[:2] / f"{sha}.tar.gz"
         if not tgz.exists():
             print(f"{lib}: source archive not in the spack cache ({tgz}): skipped")
             continue
-        keep = SRC_MEMBERS.get(lib)
         tmp = dest.with_name(dest.name + ".tmp")
         with tarfile.open(tgz) as t:
             members = []
@@ -77,6 +80,10 @@ def extract_sources() -> None:
                 m.name = rel or "."
                 members.append(m)
             t.extractall(tmp, members=members, filter="data")
+        if keep:
+            (tmp / ".sma_members").write_text("\n".join(keep) + "\n")
+        if dest.exists():
+            shutil.rmtree(dest)
         tmp.rename(dest)
         print(f"{lib}: sources {dest}")
 
