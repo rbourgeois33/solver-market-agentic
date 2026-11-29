@@ -2,7 +2,7 @@
 
   lib: hypre | muelu | petsc
   solver: <Krylov method, native name>
-      hypre: pcg | gmres | fgmres | bicgstab
+      hypre: pcg | gmres | fgmres | lgmres | cogmres | bicgstab
       muelu: a Belos solver name, e.g. "Pseudoblock CG", "Pseudoblock GMRES"
       petsc: a KSP type, e.g. cg, gmres, fgmres, bcgs
   solver_params:   {native Krylov parameters}       (optional)
@@ -42,7 +42,9 @@ import yaml
 
 LIBS = ("hypre", "muelu", "petsc")
 SECTIONS = ("solver_params", "precond_params", "backend_params")
-HYPRE_SOLVERS = ("pcg", "gmres", "fgmres", "bicgstab")
+# All run on the GPU: vector/matvec work through the ParKrylov function table (device ParVectors), only
+# the small Hessenberg/Givens arrays on the host (hypre-3.2.1 src/krylov/{gmres,lgmres,cogmres}.c).
+HYPRE_SOLVERS = ("pcg", "gmres", "fgmres", "lgmres", "cogmres", "bicgstab")
 
 
 class DeckError(ValueError):

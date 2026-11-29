@@ -23,7 +23,7 @@ KRYLOV_FAMILIES = {
     # family -> per-lib solver names (lower-case match)
     "cg": {"hypre": {"pcg"}, "muelu": {"cg", "pseudoblock cg", "block cg", "pseudoblock stochastic cg"},
            "petsc": {"cg", "pipecg", "pipecgrr", "groppcg", "nash", "stcg", "gltr"}},
-    "gmres": {"hypre": {"gmres", "fgmres"},
+    "gmres": {"hypre": {"gmres", "fgmres", "lgmres", "cogmres"},
               "muelu": {"gmres", "pseudoblock gmres", "block gmres", "flexible gmres", "gcrodr"},
               "petsc": {"gmres", "fgmres", "lgmres", "dgmres", "pgmres", "pipefgmres", "gcr"}},
     "bicgstab": {"hypre": {"bicgstab"}, "muelu": {"bicgstab"}, "petsc": {"bcgs", "ibcgs", "fbcgs", "bcgsl"}},
