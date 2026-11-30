@@ -125,6 +125,7 @@ class Driver:
     def request(self, req: Path, timeout: float, log: Path | None = None) -> str | None:
         with self.cv:
             self.capture = []
+            self.stderr_tail.clear()  # a crash report must show this request's output, not an earlier one
         self.proc.stdin.write(f"{req}\n")
         self.proc.stdin.flush()
         try:
@@ -214,8 +215,12 @@ def main(argv=None):
                     res = json.loads(out.read_text())
                     res["driver_load"] = load_info
                     write_json(out, res)
-                if done is not None and out.exists() and json.loads(out.read_text()).get("driver_restart"):
-                    d.stop()  # the request changed library-global state: fresh driver for the next one
+                res = json.loads(out.read_text()) if done is not None and out.exists() else {}
+                if res.get("driver_restart") or res.get("error"):
+                    # library-global state changed, or the library raised (PETSc error, device OOM, ...): its
+                    # state (error handlers, leaked device memory, CUDA context) can break the next requests
+                    # (seen: a hang, OOM on a config that fits, 'invalid device ordinal'), so restart fresh.
+                    d.stop()
                 if done is None:
                     tail = "\n".join(d.stderr_tail)
                     d.stop()  # timed out or crashed: restart on next request

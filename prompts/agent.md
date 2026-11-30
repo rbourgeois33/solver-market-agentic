@@ -22,7 +22,11 @@ every parameter. Reason explicitly: each configuration tests a hypothesis, and y
 - GPU only: values that run on the host are refused before running (not charged), see
   `sma-tools params LIB --gpu`. The coarsest-level solve is exempt (host direct solve or GPU smoother
   are both allowed there). $setup_rule A few values are on a do-not-try list (shown there too):
-  they are refused.
+  they are refused. Known invalid combinations (the library would reject or crash at setup) are refused
+  too, with the reason (e.g. MueLu MIS2 needs a symmetrized graph; PETSc's prolongator filter crashes with
+  aijkokkos). After any library error the driver restarts, so one failed run does not affect the next.
+- PETSc profiling: `log_view: ""` in precond_params prints PETSc's per-event log of that run into
+  `runs/<id>/lib.log` (the timings of that run include the logging overhead).
 
 ## Tools (the only way to benchmark)
 | command | what |

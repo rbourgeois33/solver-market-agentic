@@ -58,19 +58,37 @@ struct PetscDriver {
     get_mat("aijkokkos");  // default backend uploaded at load time
   }
 
+  // Cached matrix of this type (built without reading options, so no request's matrix options leak into it).
   Mat get_mat(const std::string& type) {
     auto it = mats.find(type);
     if (it != mats.end()) return it->second;
+    Mat A = new_mat(type, false);
+    mats[type] = A;
+    return A;
+  }
+
+  // with_options: MatSetFromOptions after the type, for matrix options such as -mat_cusparse_spmv_alg
+  // (they are read only there, and keep their last value as default: hence a fresh, uncached matrix).
+  Mat new_mat(const std::string& type, bool with_options) {
     Mat A;
     ck(MatCreate(PETSC_COMM_WORLD, &A), "MatCreate");
     ck(MatSetSizes(A, n, n, PETSC_DETERMINE, PETSC_DETERMINE), "MatSetSizes");
     ck(MatSetType(A, type.c_str()), "MatSetType");
+    if (with_options) ck(MatSetFromOptions(A), "MatSetFromOptions");
     ck(MatSetPreallocationCOO(A, (PetscCount)coo_i.size(), coo_i.data(), coo_j.data()), "MatSetPreallocationCOO");
     ck(MatSetValuesCOO(A, vals.data(), INSERT_VALUES), "MatSetValuesCOO");
     ck(MatAssemblyBegin(A, MAT_FINAL_ASSEMBLY), "MatAssemblyBegin");
     ck(MatAssemblyEnd(A, MAT_FINAL_ASSEMBLY), "MatAssemblyEnd");
-    mats[type] = A;
     return A;
+  }
+
+  // Any -mat_* option other than -mat_type (matrix options, e.g. -mat_cusparse_spmv_alg)?
+  static bool has_mat_options(const std::string& opts) {
+    std::istringstream ss(opts);
+    std::string t;
+    while (ss >> t)
+      if (t.rfind("-mat_", 0) == 0 && t != "-mat_type") return true;
+    return false;
   }
 
   static std::string opt_string(const char* name, const char* def) {
@@ -92,7 +110,13 @@ struct PetscDriver {
     ck(PetscOptionsInsertString(nullptr, opts.c_str()), "PetscOptionsInsertString");
     std::string mat_type = opt_string("-mat_type", "aijkokkos");
     std::string vec_type = opt_string("-vec_type", "");
-    Mat A = get_mat(mat_type);
+    const bool own_mat = has_mat_options(opts);
+    Mat A = own_mat ? new_mat(mat_type, true) : get_mat(mat_type);
+    // -log_view: PETSc reads it only at PetscInitialize; this server turns logging on for this request and
+    // prints the log into lib.log after the timed runs (timings then include the logging overhead).
+    PetscBool log_view = PETSC_FALSE;
+    PetscOptionsHasName(nullptr, nullptr, "-log_view", &log_view);
+    if (log_view) ck(PetscLogDefaultBegin(), "PetscLogDefaultBegin");
     Vec x, b;
     ck(MatCreateVecs(A, &x, &b), "MatCreateVecs");
     if (!vec_type.empty()) { ck(VecSetType(x, vec_type.c_str()), "VecSetType"); ck(VecSetType(b, vec_type.c_str()), "VecSetType"); }
@@ -207,6 +231,11 @@ struct PetscDriver {
     }
     mem.stop();
     st.mem_peak = mem.peak();
+    if (log_view) {
+      fflush(stdout);
+      PetscLogView(PETSC_VIEWER_STDOUT_WORLD);
+      fflush(stdout);
+    }
 
     // Options given but never queried: typos or options that do not apply (reported to the agent).
     PetscInt nleft;
@@ -219,6 +248,7 @@ struct PetscDriver {
     }
     VecDestroy(&x);
     VecDestroy(&b);
+    if (own_mat) MatDestroy(&A);
     ck(PetscOptionsClear(nullptr), "PetscOptionsClear");
 
     char ver[256];
@@ -227,6 +257,7 @@ struct PetscDriver {
     fill_result(j, rq, "petsc", ver, st, tol);
     j.str("ksp_type", ksp_type).str("pc_type", pc_type).str("mat_type", mat_type);
     j.str("converged_reason", reason_str).str("unused_options", unused);
+    if (log_view) j.boolean("driver_restart", true);  // logging stays on in this process: start fresh
     return j;
   }
 };

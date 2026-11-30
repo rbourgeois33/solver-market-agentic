@@ -33,6 +33,13 @@ direct solve or a GPU smoother are both allowed there. Host setup options (e.g. 
 when the setup is not measured (k = 0) and refused when it is (k > 0). Methods that are clearly
 bad on GPU are on a do-not-try list (refused, no justification given): MueLu unsmoothed aggregation,
 MT Gauss-Seidel smoothers, hypre AggInterpType 6.
+Invalid combinations are refused the same way, with the reason: MueLu MIS2 coloring without a symmetrized
+graph (MueLu throws), PETSc `pc_gamg_prolongator_filter` > 0 with aijkokkos (crashes in PETSc 3.26.1; it runs
+with aijcusparse).
+
+PETSc driver: `log_view: ""` prints the per-run PETSc log into `runs/<id>/lib.log` (driver restarted after
+it); matrix options other than `mat_type` (e.g. `mat_cusparse_spmv_alg` in backend_params) get a fresh matrix
+for that run, so they apply and never leak into later runs.
 
 MueLu `"half precision": true` is handled by the driver, not by MueLu (upstream only the Stratimikos
 adapter implements it; `CreateTpetraPreconditioner` accepts and ignores it): float copy of A, MueLu

@@ -1,8 +1,8 @@
 """GPU-only rule: classify a deck's option values as gpu / host_only / unknown (sma/gpu_support.yaml),
 plus the "do not try" list (status ruled_out, refused without justification) and host setup options
-(refused when k = 0).
+(refused when k > 0), and invalid combinations the library rejects at setup (status invalid).
 
-`sma-tools run` refuses a deck with a host_only or ruled_out finding (not charged to the budget). The coarsest-
+`sma-tools run` refuses a deck with a host_only, ruled_out or invalid finding (not charged to the budget). The coarsest-
 level solve is exempt (it may run on the host). Rules apply to EFFECTIVE values, so library defaults
 that run on the host (e.g. MueLu's default Symmetric Gauss-Seidel smoother) are caught too.
 """
@@ -103,6 +103,18 @@ def _petsc(deck: dict) -> list[dict]:
                           f"{' or '.join(R['factor_gpu_solvers'])} (given: {solver})"))
         else:
             out.append(_value_rule(key, value, r))
+    pf = R["prolongator_filter_crash"]
+    mat_type = str(opts.get("mat_type", pf["driver_default_mat_type"]))
+    for key, value in opts.items():
+        if key[len(_FIELDSPLIT.match(key).group(0)):] != "pc_gamg_prolongator_filter":
+            continue
+        try:
+            on = float(value) > 0
+        except (TypeError, ValueError):
+            on = False
+        if on and mat_type in pf["mat_types"]:
+            out.append(_f(key, value, "invalid", pf["source"],
+                          f"crashes with mat_type {mat_type} (PETSc bug); it runs with mat_type aijcusparse"))
     return out
 
 
@@ -154,6 +166,15 @@ def _muelu_list(pl: dict, where0: str) -> list[dict]:
             else:  # RILUK
                 ft = params.get("fact: type", R["fact_type_default"])
                 out.append(_f(f"{loc} / fact: type", ft, R["fact_types"].get(ft, "unknown"), R["fact_types_source"]))
+    m = R["mis2_needs_symmetrized_graph"]
+    col = pl.get("aggregation: coloring algorithm")
+    sym = pl.get("aggregation: symmetrize graph after dropping", "no symmetrization")
+    if col in m["coloring"] and (sym == "no symmetrization" or (
+            sym == "weak wins" and pl.get("aggregation: dropping may create Dirichlet", True) is False)):
+        out.append(_f(where0 + "aggregation: coloring algorithm", col, "invalid", m["source"],
+                      "MueLu rejects MIS2 on an unsymmetrized graph: set \"aggregation: symmetrize graph after "
+                      "dropping\" to \"strong wins\" (or \"weak wins\" with \"aggregation: dropping may create "
+                      "Dirichlet\" true)"))
     for k, v in pl.items():
         if k.startswith(R["exempt_prefix"]):
             out.append(_f(where0 + k, v, "exempt", "coarsest level: host or GPU allowed"))
@@ -205,7 +226,7 @@ def _host_setup(loc, v, r, setup_measured: bool) -> dict:
                                                             "measured (k = 0)")
 
 
-REFUSED = ("host_only", "ruled_out")
+REFUSED = ("host_only", "ruled_out", "invalid")
 DO_NOT_TRY = "on the do-not-try list"
 
 

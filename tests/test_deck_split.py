@@ -95,7 +95,8 @@ def test_amg_family_blocks():
 MUELU = {"lib": "muelu", "solver": "Pseudoblock CG", "split": {"a": [0, 10], "b": [10, 15]},
          "precond_params": {"Inverse Type": "BJ", "Inverse Factory Library": {
              "BJ": {"Type": "Block Jacobi", "Inverse Type 1": "ML1", "Inverse Type 2": "ML2"},
-             "ML1": {"Type": "MueLu", "smoother: type": "CHEBYSHEV", "aggregation: coloring algorithm": "mis2 aggregation"},
+             "ML1": {"Type": "MueLu", "smoother: type": "CHEBYSHEV", "aggregation: coloring algorithm": "mis2 aggregation",
+                     "aggregation: symmetrize graph after dropping": "strong wins"},
              "ML2": {"Type": "MueLu", "smoother: type": "RELAXATION",
                      "smoother: params": {"relaxation: type": "Symmetric Gauss-Seidel"}}}}}
 
@@ -135,3 +136,30 @@ def test_pchypre_rules():
     assert f["fieldsplit_P0_pc_type"] == "host_setup_unmeasured"
     assert f["fieldsplit_P1_pc_hypre_boomeramg_agg_interptype"] == "ruled_out"
     assert any(x["key"] == "fieldsplit_P0_pc_type" for x in gpu.refused(d, setup_measured=True))
+
+
+def test_muelu_mis2_needs_symmetrized_graph():
+    from sma.gpu import refused
+    base = {"lib": "muelu", "solver": "Pseudoblock CG",
+            "precond_params": {"smoother: type": "CHEBYSHEV", "aggregation: coloring algorithm": "mis2 aggregation"}}
+    assert [f["status"] for f in refused(base)] == ["invalid"]
+    ok = dict(base, precond_params={**base["precond_params"],
+                                    "aggregation: symmetrize graph after dropping": "strong wins"})
+    assert refused(ok) == []
+    weak = dict(base, precond_params={**base["precond_params"],
+                                      "aggregation: symmetrize graph after dropping": "weak wins",
+                                      "aggregation: dropping may create Dirichlet": False})
+    assert [f["status"] for f in refused(weak)] == ["invalid"]
+    teko = {"lib": "muelu", "solver": "Pseudoblock CG", "split": {"a": [0, 5], "b": [5, 10]},
+            "precond_params": {"Inverse Type": "BJ", "Inverse Factory Library": {
+                "BJ": {"Type": "Block Jacobi", "Inverse Type 1": "M", "Inverse Type 2": "M"},
+                "M": {"Type": "MueLu", **base["precond_params"]}}}}
+    assert [f["status"] for f in refused(teko)] == ["invalid"]
+
+
+def test_petsc_prolongator_filter_needs_cusparse():
+    from sma.gpu import refused
+    d = {"lib": "petsc", "solver": "cg", "precond_params": {"pc_type": "gamg", "pc_gamg_prolongator_filter": 0.05}}
+    assert [f["status"] for f in refused(d)] == ["invalid"]  # driver default aijkokkos
+    assert refused(dict(d, backend_params={"mat_type": "aijcusparse", "vec_type": "cuda"})) == []
+    assert refused(dict(d, precond_params={"pc_type": "gamg", "pc_gamg_prolongator_filter": 0})) == []

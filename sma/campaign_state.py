@@ -150,7 +150,7 @@ class Campaign:
         from .gpu import refused
         bad = refused(d, setup_measured=p["solves_per_setup"] > 0)
         if bad:
-            raise deckmod.DeckError("refused (not charged): host-only or do-not-try values:\n" + "\n".join(
+            raise deckmod.DeckError("refused (not charged): host-only, do-not-try or invalid values:\n" + "\n".join(
                 f"  {f['key']} = {f['value']}  [{f['status']}] {f['note']}"
                 + (f"\n    evidence: {f['source']}" if f["source"] else "") for f in bad))
 

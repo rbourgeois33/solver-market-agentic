@@ -60,6 +60,11 @@ petsc:
       otherwise: unknown
       source: "these KSP implementations use only Vec/Mat operations (src/ksp/ksp/impls/*), which run on the device for VECKOKKOS / MATAIJKOKKOS (gpu_roadmap); small dense Hessenberg/least-squares work stays on the host by design"
   factor_gpu_solvers: [kokkos, cusparse]
+  # Invalid combination (refused, not charged): crashes the process (a PETSc 3.26.1 bug).
+  prolongator_filter_crash:
+    mat_types: [aijkokkos, seqaijkokkos, mpiaijkokkos]
+    driver_default_mat_type: aijkokkos
+    source: "petsc-3.26.1 src/ksp/pc/impls/gamg/agg.c:1714 PCGAMGProlongatorBlockFilter_AGG -> MatEliminateZeros (aij.c:5299, compacts the host CSR in place) -> MatAssemblyEnd_SeqAIJKokkos (aijkok.kokkos.cxx:79-95, host arrays owned by Kokkos when the prolongator comes from a device product) -> SEGV or free(): invalid size. Reproduced with sma on 11k and 2.8M rows (aijkokkos crashes, aijcusparse runs)."
   exempt_prefix: "mg_coarse_"
   # PCHYPRE (pc_type hypre, pc_hypre_type boomeramg): PETSc option names -> hypre numbers (position in
   # PETSc's name table), then the hypre rules above. relax_type_coarse is the coarsest level: exempt.
@@ -101,6 +106,10 @@ muelu:
     Serial: host_only
   fact_types_source: "Trilinos 17.3.0 Ifpack2_RILUK_def.hpp:32-33 'Serial, KSPILUK //!< Multicore/GPU KokkosKernels spiluk'; default Serial at line 346"
   exempt_prefix: "coarse:"
+  # Invalid combination (refused, not charged): MueLu throws at setup.
+  mis2_needs_symmetrized_graph:
+    coloring: ["mis2 aggregation", "mis2 coarsening"]
+    source: "Trilinos 17.3.0 MueLu_ParameterListInterpreter_def.hpp:1530-1537: MIS2 coloring throws unless \"aggregation: symmetrize graph after dropping\" is \"strong wins\", or \"weak wins\" with \"aggregation: dropping may create Dirichlet\" true; MueLu_MasterList.cpp:179 default \"no symmetrization\", :226 Dirichlet default true"
 
 # ---------------------------------------------------------------------------------------------
 # Setup on the host (decision 2026-11-27): only GPU options are explored, except the setup when it does
