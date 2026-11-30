@@ -184,7 +184,7 @@ class Campaign:
         os.replace(tmp, q / "requests" / f"{rid}.req")
         # Budget: a configuration that ran counts even if it fails (diverges, crashes, times out);
         # infrastructure failures (infra_error) do not.
-        entry = {"id": rid, "submitted": time.time(), "why": why.strip(), "deck": d}
+        entry = {"id": rid, "submitted": time.time(), "why": why.strip(), "deck_file": Path(deck_path).name, "deck": d}
         hb = q / "heartbeat.json"
         req = q / "requests" / f"{rid}.req"
         # Under `sma campaign` (queue/ORCHESTRATED exists) the orchestrator starts a worker when a

@@ -5,7 +5,7 @@ import subprocess
 import pytest
 
 from sma import slurm
-from sma.status import Transcript, worker_phase
+from sma.status import Transcript, finished_line, run_summary, worker_phase
 
 
 def tool_use(i, cmd, desc=""):
@@ -13,21 +13,43 @@ def tool_use(i, cmd, desc=""):
         {"type": "tool_use", "id": i, "name": "Bash", "input": {"command": cmd, "description": desc}}]}}
 
 
-def tool_result(i):
-    return {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "content": "ok"}]}}
+def tool_result(i, text="ok"):
+    return {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "content": text}]}}
 
 
 def test_transcript_states(tmp_path):
-    tr = Transcript(tmp_path / "none.jsonl")
+    tr = Transcript(tmp_path / "none.jsonl", now=0)
     assert tr.activity()[0] == "thinking"
     tr.event(tool_use("a", "cat x", "Read deck docs"), now=10)
-    assert tr.activity(now=12)[:2] == ("tool", "Bash: Read deck docs")
+    assert tr.activity(now=12)[:2] == ("tool", "Bash  cat x")
     tr.event(tool_result("a"), now=13)
     tr.event(tool_use("b", "cd /c; sma run decks/d05.yaml --why 'h'"), now=20)
     assert tr.activity(now=30) == ("run", "d05.yaml", 20)
-    tr.event(tool_result("b"), now=40)
+    tr.event(tool_result("b", 'waiting\n{"id": 5, "valid": true, "cost_s": 0.01231, "iterations": 25}'), now=40)
     tr.event({"type": "system", "message": "a plain string"}, now=41)  # tolerated
     assert tr.activity(now=50) == ("thinking", "", 40) and tr.tool_calls == 2
+    tr.event(tool_use("c", "ls"), now=40.5)  # thinking under 1 s: no line
+    tr.event(tool_result("c"), now=41)
+    tr.finish(now=45)
+    assert [d["kind"] for d in tr.done] == ["thinking", "tool", "thinking", "run", "tool", "thinking"]
+    lines = [finished_line(d) for d in tr.done]
+    assert lines[1].endswith("   3s  Bash  cat x")
+    assert lines[3].endswith("run   cd /c; sma run decks/d05.yaml --why 'h'")
+    entry = {"deck_file": "d05.yaml", "valid": True, "cost": 0.01231, "result": {"iterations": 25, "true_relres": 8.2e-9}}
+    assert finished_line(tr.done[3], runs=[entry]).splitlines()[1].strip() == \
+        "-> d05.yaml: valid, 12.31 ms, 25 iterations, relres 8.2e-09"
+
+
+def test_finished_line_keeps_full_multiline_command():
+    cmd = "sma shell 'cd /very/long/path/" + "x" * 200 + "\npython3 work/an.py'"
+    line = finished_line({"kind": "tool", "name": "Bash", "input": {"command": cmd}, "start": 0, "end": 2})
+    first, second = line.splitlines()
+    assert "x" * 200 in first and second.strip() == "python3 work/an.py'"
+
+
+def test_run_summary():
+    e = {"deck_file": "x.yaml", "valid": False, "cost": None, "result": {"error": "diverged\n at it 3"}}
+    assert run_summary(e) == "x.yaml: invalid, diverged at it 3"
 
 
 def test_transcript_reads_appended_lines(tmp_path):

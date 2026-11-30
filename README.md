@@ -105,17 +105,20 @@ Main options (all of them, with their defaults: `sma campaign --help`):
 
 ### Follow, stop, resume
 
-While a session runs, `sma campaign` keeps one status line up to date in the terminal, e.g.
+While a session runs, `sma campaign` prints one line per thing the agent did, with its full command, and
+keeps a live line (rewritten twice a second, terminal only) for what it is doing now:
 
 ```
-session 1 | agent thinking 2m10s | runs 4/100, best 12.31 ms
-session 1 | agent running Bash: Read diagnostic log 4s | runs 4/100, best 12.31 ms
-session 1 | waiting on run d05.yaml: worker job queued 1m30s | runs 4/100, best 12.31 ms
-session 1 | waiting on run d05.yaml: running on the GPU (jzxh014) 40s | runs 4/100, best 12.31 ms
+[14:02:05]    6s  thinking
+[14:02:11]    2s  Bash  grep -n converged runs/r0005/lib.log
+[14:02:13] 4m10s  run   sma run decks/d05.yaml --why 'PMIS + ext+i'
+                         -> d05.yaml: valid, 12.31 ms, 25 iterations, relres 8.2e-09
+[14:06:23]   12s  thinking  | session 1, runs 6/100, best 12.31 ms
 ```
 
-`orchestrator.log` gets the same story without the live updates: before each run, how long the agent worked
-since the previous one, then each phase of the run. From another terminal:
+While a run waits, the live line says on what: `worker job queued`, `worker picking it up`,
+`running on the GPU (node)`. `orchestrator.log` gets the same finished lines and each phase of each run.
+From another terminal:
 
 ```bash
 C=$SMA_WORK/campaigns/poisson64

@@ -261,8 +261,7 @@ def main(argv=None) -> int:
 
     def log(msg):
         line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
-        status.clear()  # the live status line is redrawn at its next refresh
-        print(line, flush=True)
+        status.emit(line)  # above the live status line
         olog.write(line + "\n")
         olog.flush()
 

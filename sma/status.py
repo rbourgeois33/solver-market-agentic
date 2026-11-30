@@ -1,23 +1,30 @@
-"""Live status of a running campaign, shown by `sma campaign`: is the agent thinking, using a tool, or waiting
-on a benchmark run (and is that run's worker job queued, starting or running)?
+"""Live status of a running campaign, shown by `sma campaign`: one line per thing the agent did (a spell of
+thinking, a tool call with its full command, a benchmark run with its result), and a live line for what it
+is doing now, refreshed twice a second:
 
-Sources, all read-only: the agent's transcript (Claude Code stream-json, transcripts/session-NN.jsonl), the
-worker queue (queue/requests, queue/heartbeat.json, queue/worker.json) and the journal.
-- In a terminal, one line is rewritten in place every few seconds:
-    session 1 | waiting on run d05.yaml: running on the GPU (jzxh014) 1m10s | runs 4/100, best 12.3 ms
-- In orchestrator.log, one line per run phase (worker queued / starting / running, done), and before each
-  run a summary of the agent's work since the previous one (time, tool calls).
+    [14:02:05]    6s  thinking
+    [14:02:11]    2s  Bash  grep -n converged runs/r0005/lib.log
+    [14:02:13] 4m10s  run   sma run decks/d05.yaml --why 'PMIS + ext+i'
+                         -> d05.yaml: valid, 12.31 ms, 25 iterations, relres 8.2e-09
+    [14:06:23]   12s  thinking  | session 1, runs 6/100, best 12.31 ms          <- live, rewritten in place
+
+Sources, all read-only: the agent's transcript (Claude Code stream-json, transcripts/session-NN.jsonl) and the
+worker queue files (queue/requests, queue/heartbeat.json, queue/worker.json): no Slurm query. The live line
+(terminal only) says what a pending run waits for: worker job queued, starting, running on the GPU.
+orchestrator.log gets the finished lines and each phase of each run.
 """
 from __future__ import annotations
 
 import json
 import re
+import shutil
 import sys
 import threading
 import time
 from pathlib import Path
 
 RUN_CMD = re.compile(r"(?:^|[;&|]\s*|\s)sma(?:-tools)?\s+run\s+(\S+)")
+THINKING_MIN_S = 1.0  # shorter spells between two tool calls are not shown
 
 
 def _fmt(s: float) -> str:
@@ -25,14 +32,41 @@ def _fmt(s: float) -> str:
     return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
 
 
-class Transcript:
-    """Incremental reader of one Claude Code stream-json transcript: the tool calls still waiting for a result."""
+def _text(content) -> str:
+    """Text of a tool_result content (a string or a list of {type: text, text})."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(c.get("text", "") for c in content if isinstance(c, dict))
+    return ""
 
-    def __init__(self, path: Path):
+
+def run_summary(entry: dict) -> str:
+    """'d05.yaml: valid, 12.31 ms, 25 iterations' from a journal entry."""
+    r = entry.get("result") or {}
+    parts = ["valid" if entry.get("valid") else "invalid"]
+    if entry.get("valid") and isinstance(entry.get("cost"), (int, float)):
+        parts.append(f"{entry['cost'] * 1e3:.2f} ms")
+    if "iterations" in r:
+        parts.append(f"{r['iterations']} iterations")
+    if isinstance(r.get("true_relres"), (int, float)):
+        parts.append(f"relres {r['true_relres']:.1e}")
+    if r.get("error"):
+        parts.append(" ".join(str(r["error"]).split())[:150])
+    deck = entry.get("deck_file") or entry.get("id", "?")
+    return f"{deck}: " + ", ".join(parts)
+
+
+class Transcript:
+    """Incremental reader of one Claude Code stream-json transcript. `done` collects the finished items
+    (thinking spells, tool calls) in order; `activity()` says what is going on now."""
+
+    def __init__(self, path: Path, now: float | None = None):
         self.path, self.offset, self.buf = path, 0, ""
         self.pending: dict[str, dict] = {}  # tool_use id -> {name, input, t}
-        self.last_result = time.time()       # end of the last tool call: the agent has been thinking since
+        self.last_result = time.time() if now is None else now  # the agent has been thinking since
         self.tool_calls = 0
+        self.done: list[dict] = []          # {kind, name, input, start, end, result}
 
     def update(self) -> None:
         try:
@@ -50,6 +84,10 @@ class Transcript:
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue
 
+    def _thinking_done(self, now: float) -> None:
+        if not self.pending and now - self.last_result >= THINKING_MIN_S:
+            self.done.append({"kind": "thinking", "start": self.last_result, "end": now})
+
     def event(self, e: dict, now: float | None = None) -> None:
         now = time.time() if now is None else now
         msg = e.get("message") if isinstance(e, dict) else None
@@ -58,24 +96,52 @@ class Transcript:
             return
         for c in content:
             if e.get("type") == "assistant" and c.get("type") == "tool_use":
+                self._thinking_done(now)
                 self.pending[c["id"]] = {"name": c.get("name", "?"), "input": c.get("input") or {}, "t": now}
                 self.tool_calls += 1
             elif e.get("type") == "user" and c.get("type") == "tool_result":
-                if self.pending.pop(c.get("tool_use_id"), None) is not None:
-                    self.last_result = now
+                t = self.pending.pop(c.get("tool_use_id"), None)
+                if t is not None:
+                    self.done.append({"kind": classify(t)[0], "name": t["name"], "input": t["input"], "start": t["t"],
+                                      "end": now, "result": _text(c.get("content"))})
+                    if not self.pending:
+                        self.last_result = now
+
+    def finish(self, now: float | None = None) -> None:
+        """End of the session: the last spell of thinking (the agent's final message) is finished too."""
+        self._thinking_done(time.time() if now is None else now)
 
     def activity(self, now: float | None = None) -> tuple[str, str, float]:
         """(kind, detail, since): kind = thinking | tool | run; detail = the tool call or the deck of the run."""
-        now = time.time() if now is None else now
         if not self.pending:
             return "thinking", "", self.last_result
         tool = max(self.pending.values(), key=lambda x: x["t"])
-        cmd = str(tool["input"].get("command", ""))
-        m = RUN_CMD.search(cmd) if tool["name"] == "Bash" else None
-        if m:
-            return "run", Path(m.group(1).strip("'\"")).name, tool["t"]
-        what = tool["input"].get("description") or cmd or tool["input"].get("file_path") or ""
-        return "tool", f"{tool['name']}: {' '.join(str(what).split())[:60]}", tool["t"]
+        kind, detail = classify(tool)
+        return kind, detail, tool["t"]
+
+
+def classify(tool: dict) -> tuple[str, str]:
+    """('run', deck file name) for `sma run`, else ('tool', 'Name  full command or path')."""
+    cmd = str(tool["input"].get("command", ""))
+    m = RUN_CMD.search(cmd) if tool["name"] == "Bash" else None
+    if m:
+        return "run", Path(m.group(1).strip("'\"")).name
+    what = cmd or tool["input"].get("file_path") or tool["input"].get("pattern") or tool["input"].get("description") or ""
+    return "tool", f"{tool['name']}  {str(what).strip()}"
+
+
+def finished_line(item: dict, clock: str = "%H:%M:%S", runs: list[dict] = ()) -> str:
+    """One finished item; a multi-line command keeps its lines, indented under the first one. `runs`: the
+    journal entries of the runs this tool call made, one `-> result` line each."""
+    head = f"[{time.strftime(clock, time.localtime(item['start']))}] {_fmt(item['end'] - item['start']):>5}  "
+    if item["kind"] == "thinking":
+        return head + "thinking"
+    kind, detail = classify(item)
+    if kind == "run":
+        detail = "run   " + str(item["input"].get("command", "")).strip()
+    first, *rest = detail.splitlines() or [""]
+    pad = " " * (len(head) + 2)
+    return "\n".join([head + first] + [pad + ln for ln in rest] + [f"{pad}-> {run_summary(e)}" for e in runs])
 
 
 def worker_phase(queue: Path) -> str:
@@ -99,64 +165,88 @@ def worker_phase(queue: Path) -> str:
 
 
 class StatusLine(threading.Thread):
-    """Refreshes the status every `period` seconds while a session runs (see the module docstring)."""
+    """Prints the finished items and refreshes the live line every `period` seconds while a session runs
+    (see the module docstring). Everything written to the terminal goes through `emit`/`clear` so that the
+    live line and the orchestrator's own messages do not overwrite each other."""
 
-    def __init__(self, campaign, log_file, period: float = 5.0):
+    def __init__(self, campaign, log_file, period: float = 0.5):
         super().__init__(daemon=True)
         self.c, self.log_file, self.period = campaign, log_file, period
         self.tty = sys.stdout.isatty()
         self.stop_evt = threading.Event()
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()      # session state
+        self.out = threading.Lock()       # terminal
+        self.live = False                 # a live line is on screen
         self.session: tuple[int, Transcript] | None = None
         self.run_state: tuple[str, str] | None = None  # (deck, phase) last logged
-        self.calls_at_run = 0
-        self.since_run = time.time()
 
     def start_session(self, n: int, transcript: Path) -> None:
         with self.lock:
             self.session = (n, Transcript(transcript))
-            self.calls_at_run, self.since_run = 0, time.time()
 
     def end_session(self) -> None:
         with self.lock:
-            self.session = None
+            if self.session is not None:
+                tr = self.session[1]
+                tr.update()
+                tr.finish()
+                self._flush(tr)
+            self.session, self.run_state = None, None
         self.clear()
 
     def clear(self) -> None:
-        if self.tty:
+        with self.out:
+            self._clear()
+
+    def _clear(self) -> None:
+        if self.tty and self.live:
             sys.stdout.write("\r\033[K")
             sys.stdout.flush()
+        self.live = False
 
-    def _log(self, msg: str) -> None:  # orchestrator.log only: the terminal shows the live line
-        self.log_file.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    def emit(self, text: str) -> None:
+        """A finished line, printed above the live line (which is redrawn at the next refresh)."""
+        with self.out:
+            self._clear()
+            print(text, flush=True)
+
+    def _log(self, msg: str, t: float | None = None) -> None:  # orchestrator.log only
+        self.log_file.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t))}] {msg}\n")
         self.log_file.flush()
 
+    def _flush(self, tr: Transcript) -> None:
+        for item in tr.done:
+            runs = [e for e in self.c.journal() if item["start"] - 1 <= e.get("submitted", 0) <= item["end"]] \
+                if item["kind"] == "run" else []
+            self.emit(finished_line(item, runs=runs))
+            self.log_file.write(finished_line(item, "%Y-%m-%d %H:%M:%S", runs) + "\n")
+        if tr.done:
+            self.log_file.flush()
+        tr.done.clear()
+
     def line(self) -> str | None:
+        """Prints what finished since the last call; returns the live line (None between sessions)."""
         with self.lock:
             if self.session is None:
                 return None
             n, tr = self.session
             tr.update()
+            self._flush(tr)
             kind, detail, since = tr.activity()
             now = time.time()
             if kind == "run":
                 phase = worker_phase(self.c.dir / "queue")
-                if self.run_state is None:
-                    self._log(f"agent: {_fmt(now - self.since_run)} of work since the previous run "
-                              f"({tr.tool_calls - self.calls_at_run} tool calls), now running {detail}")
                 if self.run_state != (detail, phase):
                     self._log(f"run {detail}: {phase}")
                 self.run_state = (detail, phase)
-                state = f"waiting on run {detail}: {phase} {_fmt(now - since)}"
+                state = f"run   {detail}: {phase}"
             else:
-                if self.run_state is not None:
-                    self._log(f"run {self.run_state[0]}: done")
-                    self.run_state, self.calls_at_run, self.since_run = None, tr.tool_calls, now
-                state = (f"agent thinking {_fmt(now - since)}" if kind == "thinking" else
-                         f"agent running {detail} {_fmt(now - since)}")
+                self.run_state = None
+                state = "thinking" if kind == "thinking" else detail
         best = self.c.best()
         best_s = f", best {best['cost'] * 1e3:.2f} ms" if best else ""
-        return f"session {n} | {state} | runs {self.c.used()}/{self.c.params['budget']}{best_s}"
+        head = f"[{time.strftime('%H:%M:%S', time.localtime(since))}] {_fmt(now - since):>5}  "
+        return f"{head}{' '.join(state.split())}  | session {n}, runs {self.c.used()}/{self.c.params['budget']}{best_s}"
 
     def run(self):
         while not self.stop_evt.wait(self.period):
@@ -165,5 +255,8 @@ class StatusLine(threading.Thread):
             except Exception:  # the status must never stop the campaign
                 continue
             if text and self.tty:
-                sys.stdout.write("\r\033[K" + text[:200])
-                sys.stdout.flush()
+                width = shutil.get_terminal_size((120, 24)).columns - 1  # a wrapped line cannot be redrawn
+                with self.out:
+                    sys.stdout.write("\r\033[K" + (text if len(text) <= width else text[:width - 1] + "…"))
+                    sys.stdout.flush()
+                    self.live = True
