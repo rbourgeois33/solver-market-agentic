@@ -117,7 +117,7 @@ def _smoother_defs(pl: dict, where: str):
             yield f"{where}smoother: {side}type", t, pl.get(f"smoother: {side}params", {}) or \
                 pl.get("smoother: params", {})
     if not found and not where.rstrip(" /").split(" / ")[-1].startswith("level "):
-        yield "smoother: type (default)", rules()["muelu"]["smoother_type_default"], pl.get("smoother: params", {})
+        yield f"{where}smoother: type (default)", rules()["muelu"]["smoother_type_default"], pl.get("smoother: params", {})
 
 
 def _muelu(deck: dict) -> list[dict]:

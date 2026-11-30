@@ -57,7 +57,7 @@ precond_params:
   fieldsplit_a_ksp_type: preonly
   fieldsplit_a_pc_type: gamg
   fieldsplit_b_ksp_type: preonly
-  fieldsplit_b_pc_type: gamg            # this PETSc is built without hypre (use lib: hypre for BoomerAMG)
+  fieldsplit_b_pc_type: hypre           # PCHYPRE (BoomerAMG): fieldsplit_b_pc_hypre_boomeramg_* options
 ```
 ```yaml
 # hypre: additive block-Jacobi, one BoomerAMG per block (its own HYPRE_BoomerAMGSet<Name> keys)

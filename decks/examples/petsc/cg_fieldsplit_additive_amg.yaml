@@ -1,6 +1,6 @@
 comment: >
   Two fields numbered one after the other: additive fieldsplit, one GAMG per field.
-  Set split: to the system's blocks (analysis.json blocks). (This PETSc is built without hypre.)
+  Set split: to the system's blocks (analysis.json blocks).
 lib: petsc
 solver: cg
 split: {b0: [0, 1000], b1: [1000, 1500]}
