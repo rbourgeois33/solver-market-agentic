@@ -1,22 +1,52 @@
 # Decks
 
 A deck is one configuration, in YAML, using **each library's own parameter names** (exactly what
-the library documents). Only the keys present are set; everything else keeps the library default.
-The full reference is the docstring of `sma/deck.py`; examples in `decks/examples/`.
+the library documents). This page is the reference; examples are in `decks/examples/`.
 
 ```yaml
+comment: free text (optional; not sent to the library)
 lib: hypre            # hypre | muelu | petsc
 solver: pcg           # native Krylov name
 solver_params: {...}  # native Krylov parameters
 precond_params: {...} # native AMG parameters
 backend_params: {...} # library-wide GPU settings (hypre, petsc)
+split: {...}          # optional: block preconditioners, see below
+blocks: {...}         # hypre with split: only
 ```
 
 | lib | solver | solver_params | precond_params | backend_params |
 |---|---|---|---|---|
 | hypre | pcg, gmres, fgmres, lgmres, cogmres, bicgstab | `HYPRE_<Solver>Set<Name>` suffix: Tol, MaxIter, KDim, TwoNorm, RecomputeResidual... | `HYPRE_BoomerAMGSet<Name>` suffix; `"Name:k"` for indexed setters (CycleRelaxType:3, LevelRelaxWt:2); arrays as lists (`NumGridSweeps: [1, 1, 1, 1]`) | `HYPRE_Set<Name>` suffix: SpGemmUseVendor, SpMVUseVendor, SpMVAlgorithm, SpTransUseVendor, UseGpuRand, LogLevel, NumThreads (the driver restarts after a request that sets one: they are library-global) |
 | muelu | Belos name ("Pseudoblock CG", "Pseudoblock GMRES", ...) | Belos ParameterList keys | MueLu ParameterList keys, **quoted** (`"smoother: type": CHEBYSHEV`), nested dict = sublist, reals as `0.0` | none |
-| petsc | KSP type (cg, gmres, fgmres, bcgs...) | PETSc options without dash (ksp_max_it...) | PETSc options (pc_type, pc_gamg_*, mg_levels_*) | mat_type (aijkokkos default, aijcusparse), vec_type |
+| petsc | KSP type (cg, gmres, fgmres, bcgs...) | PETSc options without dash (ksp_max_it...) | PETSc options (pc_type, pc_gamg_*, mg_levels_*) | mat_type (aijkokkos, aijcusparse), vec_type |
+
+PETSc: the three sections are merged into one options database, so a key may appear in only one of them;
+`ksp_type` is `solver`. Keys are written without their dash.
+
+## What the tools set
+
+Everything a deck does not set keeps the library default, except these (a deck setting the key wins):
+
+| lib | key | value | why |
+|---|---|---|---|
+| all | the library's own tolerance (hypre `Tol`, Belos `Convergence Tolerance`, PETSc `ksp_rtol`) | the campaign `--tol` | the library stops near the target; validity is checked on the true residual anyway |
+| petsc | `pc_type` | `gamg` | PETSc's default PC (ILU) runs on the host |
+| petsc | `mat_type` | `aijkokkos` | the GPU matrix type (`aijcusparse` is the other) |
+| hypre | BoomerAMG `Tol`, `MaxIter` | 0, 1 | BoomerAMG as a preconditioner: one V-cycle per application |
+| muelu | preconditioner side | left for the cg family, right otherwise | Belos CG needs left; GMRES / BiCGStab then monitor the unpreconditioned residual |
+
+## Krylov and AMG families
+
+A campaign allows some families (`--krylov`, `--amg`); a deck whose solver is in no family is refused.
+
+| family | hypre | PETSc | MueLu (Belos names containing) |
+|---|---|---|---|
+| cg (symmetric) | pcg | cg, pipecg, pipecgrr, groppcg, fcg, pipefcg, cr, pipecr, minres, symmlq | cg, minres |
+| gmres | gmres, fgmres, lgmres, cogmres | gmres, fgmres, lgmres, dgmres, pgmres, pipefgmres, gcr, pipegcr | gmres, gcrodr |
+| bicgstab | bicgstab | bcgs, ibcgs, fbcgs, fbcgsr, bcgsl, pipebcgs, tfqmr, tcqmr, cgs | bicgstab, tfqmr |
+
+AMG family: hypre = classical; MueLu = aggregation; PETSc = classical with `pc_type: hypre` or
+`pc_gamg_type: classical` (in any block), aggregation otherwise.
 
 Every accepted name, with type, default and doc text, comes from the installed library itself:
 `sma-tools params hypre|muelu|petsc [--grep REGEX] [--section S] [--full]` (built by `sma-tools catalog`
@@ -26,8 +56,9 @@ callbacks) are listed with the reason.
 
 **GPU only**: values that run on the host are refused by `sma-tools run` (not charged), using the rules
 and evidence in `sma/gpu_support.yaml` (`sma-tools params LIB --gpu`; `sma-tools gpu-check DECK` to
-check without running). Rules apply to effective values, library defaults included (MueLu's default
-smoother is Symmetric Gauss-Seidel, which runs on the host). The coarsest-level solve is exempt: a host
+check without running; the statuses are listed in `sma/gpu.py`). Rules apply to effective values,
+library defaults and the tools' defaults included (MueLu's default smoother is Symmetric Gauss-Seidel,
+which runs on the host). The coarsest-level solve is exempt: a host
 direct solve or a GPU smoother are both allowed there. Host setup options (e.g. MueLu
 `"aggregation: backend": host`, and MueLu's default `"aggregation: coloring algorithm": serial`) are allowed
 when the setup is not measured (k = 0) and refused when it is (k > 0). Methods that are clearly
@@ -77,7 +108,8 @@ blocks:
 ```
 ```yaml
 # MueLu: Teko block preconditioner (Stratimikos ParameterList: inverse library, blocks numbered from 1
-# in split order); "Type: MueLu" entries take MueLu ParameterList keys
+# in split order); "Type: MueLu" entries take MueLu ParameterList keys. Block preconditioner types and
+# inverse types of this build: sma-tools params muelu --section teko
 lib: muelu
 solver: Pseudoblock CG
 split: {a: [0, 2332800], b: [2332800, 2827009]}

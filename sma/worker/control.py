@@ -1,6 +1,7 @@
 """Start / stop / inspect the bench worker of a campaign.
 
-mode "slurm": submits machines/<machine>/worker.slurm (exclusive GPU node), records the job id.
+mode "slurm": a Slurm job in machines/<machine>/gpu.slurm (exclusive node by default), records the job id;
+  each driver runs as its own job step, started with $SMA_DRIVER_LAUNCHER (machines/<machine>/env.sh).
 mode "local": runs the dispatcher as a detached local process (private machine with a GPU).
 Stopping always writes queue/STOP, then scancel / kill as a hard stop, so no GPU job is orphaned.
 """
@@ -14,15 +15,17 @@ import sys
 import time
 from pathlib import Path
 
-from .. import REPO_DIR, sma_work
+from .. import REPO_DIR, slurm, sma_work
+
+IDLE_TIMEOUT = 600  # seconds without requests before the worker exits
 
 
 def _info_path(campaign_dir: Path) -> Path:
     return campaign_dir / "queue" / "worker.json"
 
 
-def start(campaign_dir: Path, system: str, mode: str, machine: str | None, time_limit: str,
-          idle_timeout: int, exclusive: bool = True) -> dict:
+def start(campaign_dir: Path, system: str, mode: str, time_limit: str, idle_timeout: int,
+          exclusive: bool = True) -> dict:
     q = campaign_dir / "queue"
     q.mkdir(parents=True, exist_ok=True)
     (q / "STOP").unlink(missing_ok=True)
@@ -30,24 +33,16 @@ def start(campaign_dir: Path, system: str, mode: str, machine: str | None, time_
     bindir = sma_work() / "bin"
     cmd = [sys.executable, "-m", "sma.worker.dispatcher", "--system", system, "--queue", str(q),
            "--bin", str(bindir), "--idle-timeout", str(idle_timeout)]
-    if mode == "slurm":
-        # each driver = its own 1-rank MPI step (mpirun is a stub on Jean Zay); one at a time,
-        # so a plain srun step gets the whole allocation (no --overlap)
-        cmd += ["--launcher", "srun --ntasks=1 --cpus-per-task=24 --gres=gpu:1"]
+    if mode == "slurm":  # one driver step at a time: it gets the whole allocation
+        cmd += ["--launcher", os.environ.get("SMA_DRIVER_LAUNCHER", "")]
     if mode == "local":
         log = open(q / "worker.log", "a")
         p = subprocess.Popen(cmd, cwd=REPO_DIR, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         info = {"mode": "local", "pid": p.pid, "started": time.time()}
     else:
-        script = REPO_DIR / "machines" / machine / "worker.slurm"
-        out = subprocess.run(
-            ["timeout", "100", "sbatch", "--parsable", f"--time={time_limit}", f"--output={q}/worker-%j.out",
-             *(["--exclusive"] if exclusive else []), str(script), *cmd],
-            cwd=REPO_DIR, capture_output=True, text=True)
-        if out.returncode != 0:
-            raise SystemExit(f"sbatch failed: {out.stderr.strip()}")
-        info = {"mode": "slurm", "job_id": out.stdout.strip().split(";")[0], "started": time.time(),
-                "exclusive": exclusive}
+        job = slurm.sbatch("gpu", cmd, "sma-worker", [f"--time={time_limit}", *(["--exclusive"] if exclusive else [])],
+                           output=f"{q}/worker-%j.out")
+        info = {"mode": "slurm", "job_id": job, "started": time.time(), "exclusive": exclusive}
     _info_path(campaign_dir).write_text(json.dumps(info, indent=2) + "\n")
     return info
 

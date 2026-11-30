@@ -54,8 +54,8 @@ def test_cross_profile_matches_bruteforce():
 def test_two_fields_detected_by_both():
     A, n0 = two_fields()
     r = blocks(A)
-    assert abs(r["detectors"]["pattern"]["splits"][0] - n0) <= 5
-    d = r["detectors"]["coupling_stencil"]
+    assert abs(r["detectors"]["nnz_per_row"]["splits"][0] - n0) <= 5
+    d = r["detectors"]["multi_feature"]
     assert len(d["splits"]) == 1 and abs(d["splits"][0] - n0) <= 32   # approximate by design
     assert [b["name"] for b in d["blocks"]] == ["b0", "b1"]
     c = r["candidate_splits"][0]
@@ -69,8 +69,8 @@ def test_two_fields_detected_by_both():
 
 def test_single_field_no_split():
     r = blocks(lap2d(80))
-    assert r["detectors"]["pattern"]["splits"] == []
-    assert r["detectors"]["coupling_stencil"]["splits"] == []
+    assert r["detectors"]["nnz_per_row"]["splits"] == []
+    assert r["detectors"]["multi_feature"]["splits"] == []
 
 
 def test_block_stats_coupling_strength():

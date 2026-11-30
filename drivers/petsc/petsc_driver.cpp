@@ -1,7 +1,7 @@
 // PETSc KSP + PCGAMG bench server (GPU matrices: aijkokkos / aijcusparse, 1 MPI rank in v1).
 // Config: one line of PETSc options (written by sma/deck.py), inserted into the global options
-// database for the duration of one request. mat_type/vec_type choose the GPU backend
-// (default aijkokkos/kokkos); one matrix per mat_type is cached so the CSR is uploaded once per type.
+// database for the duration of one request. mat_type (always given: sma/deck.py defaults it to aijkokkos)
+// and vec_type choose the GPU backend; one matrix per mat_type is cached so the CSR is uploaded once per type.
 #include <petscksp.h>
 
 #include <cstdarg>
@@ -146,8 +146,7 @@ struct PetscDriver {
     auto setup = [&] {
       ck(KSPCreate(PETSC_COMM_WORLD, &ksp), "KSPCreate");
       ck(KSPSetOperators(ksp, A, A), "KSPSetOperators");
-      ck(KSPSetTolerances(ksp, tol, PETSC_CURRENT, PETSC_CURRENT, PETSC_CURRENT), "KSPSetTolerances");
-      ck(KSPSetFromOptions(ksp), "KSPSetFromOptions");  // options override the default rtol
+      ck(KSPSetFromOptions(ksp), "KSPSetFromOptions");  // ksp_rtol: the deck's, else the campaign tol (sma/deck.py)
       if (!split.empty()) {
         PC pc0;
         PetscBool is_fs = PETSC_FALSE;

@@ -1,10 +1,15 @@
-"""GPU-only rule: classify a deck's option values as gpu / host_only / unknown (sma/gpu_support.yaml),
-plus the "do not try" list (status ruled_out, refused without justification) and host setup options
-(refused when k > 0), and invalid combinations the library rejects at setup (status invalid).
+"""GPU-only rule: classify the option values of a deck with sma/gpu_support.yaml.
 
-`sma-tools run` refuses a deck with a host_only, ruled_out or invalid finding (not charged to the budget). The coarsest-
-level solve is exempt (it may run on the host). Rules apply to EFFECTIVE values, so library defaults
-that run on the host (e.g. MueLu's default Symmetric Gauss-Seidel smoother) are caught too.
+Statuses (one vocabulary, also used by the catalogue view):
+  gpu         runs on the device                     host_only   runs on the host: refused
+  host_setup  setup step on the host: allowed when the setup is not measured (k = 0), refused when k > 0
+  do_not_try  on the do-not-try list: refused        invalid     the library rejects or crashes: refused
+  exempt      coarsest level (host or GPU allowed)   unknown     no rule: allowed, without a guarantee
+  depends     (catalogue only) decided by a sub-parameter
+
+Rules apply to EFFECTIVE values: the defaults of the libraries and of the tools are checked too (e.g.
+MueLu's default Symmetric Gauss-Seidel smoother, PETSc's mat_type aijkokkos set by the tools).
+`sma-tools run` refuses a deck with a refused finding before running it (not charged).
 """
 from __future__ import annotations
 
@@ -14,158 +19,150 @@ from pathlib import Path
 
 import yaml
 
+from .deck import petsc_options, strip_fieldsplit
+
+COARSE = "coarsest level: host or GPU allowed"
+RANK = {None: -1, "gpu": 0, "unknown": 0, "exempt": 0, "host_setup": 1, "host_only": 2, "do_not_try": 3, "invalid": 4}
+
 
 @lru_cache
 def rules() -> dict:
     return yaml.safe_load((Path(__file__).with_name("gpu_support.yaml")).read_text())
 
 
-def _f(key, value, status, source, note=""):
-    return {"key": key, "value": value, "status": status, "source": source, "note": note}
+def _f(key, value, status, source="", note="", rule=None):
+    """One finding; status None = no GPU rule (kept for the lists). rule = (lib, parameter name), the key
+    of the do-not-try and host-setup lists."""
+    return {"key": key, "value": value, "status": status, "source": source, "note": note, "rule": rule}
 
 
-def _value_rule(key, value, r) -> dict:
-    v = value if not isinstance(value, str) else value.strip()
-    if v in r.get("gpu", []):
-        st = "gpu"
-    elif v in r.get("host_only", []):
-        st = "host_only"
-    else:
-        st = r.get("otherwise", "unknown")
-    return _f(key, value, st, r.get("source", ""), r.get("note", ""))
+def _value_rule(key, value, r, rule) -> dict:
+    v = value.strip() if isinstance(value, str) else value
+    st = "gpu" if v in r.get("gpu", []) else "host_only" if v in r.get("host_only", []) else r.get("otherwise", "unknown")
+    return _f(key, value, st, r.get("source", ""), r.get("note", ""), rule)
+
+
+def _leaves(d: dict, path: str = ""):
+    """(location, key, value) for every leaf of a nested parameter dict."""
+    for k, v in d.items():
+        if isinstance(v, dict):
+            yield from _leaves(v, f"{path}{k} / ")
+        else:
+            yield f"{path}{k}", k, v
 
 
 # ------------------------------------------------------------------ hypre
 def _hypre(deck: dict) -> list[dict]:
     R = rules()["hypre"]
     out = []
-    for where, pp in _hypre_precond_lists(deck):
+    lists = [(f"blocks / {n} / ", (b or {}).get("precond_params") or {}) for n, b in deck["blocks"].items()] \
+        if deck.get("blocks") else [("", deck["precond_params"])]
+    for where, pp in lists:
         for key, value in pp.items():
+            name = key.split(":")[0]  # "Name:k" setters: the rule of Name
             if key in R["exempt"]:
-                out.append(_f(where + key, value, "exempt", "coarsest level: host or GPU allowed"))
-                continue
-            r = R["rules"].get(key.split(":")[0])
-            if r:
-                out.append(_value_rule(where + key, value, r))
+                out.append(_f(where + key, value, "exempt", COARSE, rule=("hypre", name)))
+            elif name in R["rules"]:
+                out.append(_value_rule(where + key, value, R["rules"][name], ("hypre", name)))
+            else:
+                out.append(_f(where + key, value, None, rule=("hypre", name)))
     return out
 
 
-def _hypre_precond_lists(deck: dict):
-    """(location prefix, BoomerAMG params): the whole-matrix preconditioner, or one per block."""
-    if deck.get("blocks"):
-        for name, b in deck["blocks"].items():
-            yield f"blocks / {name} / ", (b or {}).get("precond_params", {}) or {}
-    else:
-        yield "", deck.get("precond_params", {})
-
-
 # ------------------------------------------------------------------ petsc
-_FIELDSPLIT = re.compile(r"^(?:fieldsplit_[A-Za-z0-9]+_)*")   # split names: letters and digits only
-
-
 def _petsc(deck: dict) -> list[dict]:
     R = rules()["petsc"]
-    opts = {**deck.get("solver_params", {}), **deck.get("precond_params", {}), **deck.get("backend_params", {})}
-    opts.setdefault("ksp_type", deck.get("solver"))
-    out = []
     H = R["pchypre"]
+    opts = petsc_options(deck)
+    out = []
     for key, value in opts.items():
-        split_prefix = _FIELDSPLIT.match(key).group(0)
-        rest = key[len(split_prefix):]
+        rest = strip_fieldsplit(key)
         if rest.startswith(R["exempt_prefix"]) or rest in H["exempt"]:
-            out.append(_f(key, value, "exempt", "coarsest level: host or GPU allowed"))
-            continue
-        if rest in H["options"]:  # BoomerAMG through PETSc: name -> hypre value -> hypre rule
+            out.append(_f(key, value, "exempt", COARSE, rule=("petsc", rest)))
+        elif rest in H["options"]:  # BoomerAMG through PETSc: PETSc name -> hypre value -> hypre rule
             o = H["options"][rest]
-            names = o.get("names")
-            try:
-                hv = names.index(str(value)) if names else int(value)
-            except ValueError:
+            if str(value) not in o["names"]:
                 out.append(_f(key, value, "unknown", H["source"], "not a PETSc name for this option"))
                 continue
-            f = _value_rule(key, hv, rules()["hypre"]["rules"][o["hypre"]])
+            hv = o["names"].index(str(value))
+            f = _value_rule(key, hv, rules()["hypre"]["rules"][o["hypre"]], ("hypre", o["hypre"]))
             f.update(value=value, note=f"hypre {o['hypre']} {hv}", source=f["source"] + "; " + H["source"])
-            if hv in rules().get("do_not_try", {}).get("hypre", {}).get(o["hypre"], []):
-                f.update(status="ruled_out", source="", note=DO_NOT_TRY)
             out.append(f)
-            continue
-        m = re.match(r"^((?:mg_levels_(?:\d+_)?)?)(mat_type|vec_type|pc_type|ksp_type)$", rest)
-        if not m:
-            continue
-        prefix, base = m.groups()
-        prefix = split_prefix + prefix
-        r = R["rules"][base]
-        if base == "pc_type" and value in r.get("factor", []):
-            solver = opts.get(f"{prefix}pc_factor_mat_solver_type")
-            st = "gpu" if solver in R["factor_gpu_solvers"] else "host_only"
-            out.append(_f(key, value, st, r["source"],
-                          f"factorization on the GPU needs {prefix}pc_factor_mat_solver_type "
-                          f"{' or '.join(R['factor_gpu_solvers'])} (given: {solver})"))
+        elif m := re.match(r"^((?:mg_levels_(?:\d+_)?)?)(mat_type|vec_type|pc_type|ksp_type)$", rest):
+            prefix, base = key[:len(key) - len(rest)] + m.group(1), m.group(2)
+            r = R["rules"][base]
+            if base == "pc_type" and value in r["factor"]:
+                solver = opts.get(f"{prefix}pc_factor_mat_solver_type")
+                out.append(_f(key, value, "gpu" if solver in R["factor_gpu_solvers"] else "host_only", r["source"],
+                              f"factorization on the GPU needs {prefix}pc_factor_mat_solver_type "
+                              f"{' or '.join(R['factor_gpu_solvers'])} (given: {solver})", ("petsc", rest)))
+            else:
+                out.append(_value_rule(key, value, r, ("petsc", rest)))
         else:
-            out.append(_value_rule(key, value, r))
+            out.append(_f(key, value, None, rule=("petsc", rest)))
     pf = R["prolongator_filter_crash"]
-    mat_type = str(opts.get("mat_type", pf["driver_default_mat_type"]))
     for key, value in opts.items():
-        if key[len(_FIELDSPLIT.match(key).group(0)):] != "pc_gamg_prolongator_filter":
+        if strip_fieldsplit(key) != "pc_gamg_prolongator_filter":
             continue
         try:
             on = float(value) > 0
         except (TypeError, ValueError):
             on = False
-        if on and mat_type in pf["mat_types"]:
+        if on and opts["mat_type"] in pf["mat_types"]:
             out.append(_f(key, value, "invalid", pf["source"],
-                          f"crashes with mat_type {mat_type} (PETSc bug); it runs with mat_type aijcusparse"))
+                          f"crashes with mat_type {opts['mat_type']} (PETSc bug); it runs with mat_type aijcusparse"))
     return out
 
 
 # ------------------------------------------------------------------ muelu
-def _smoother_defs(pl: dict, where: str):
-    """(location, type, params) for every smoother defined in a MueLu parameter list level."""
+def _muelu(deck: dict) -> list[dict]:
+    """The MueLu ParameterList, or with a split each Teko inverse of Type MueLu (checked like a MueLu
+    list); every parameter of the deck is also listed for the do-not-try / host-setup lists."""
+    pl = deck["precond_params"]
+    lists = [("", pl)]
+    if deck.get("split"):
+        lists = [(f"Inverse Factory Library / {n} / ", {k: v for k, v in x.items() if k != "Type"})
+                 for n, x in (pl.get("Inverse Factory Library") or {}).items()
+                 if isinstance(x, dict) and str(x.get("Type", "")).lower() == "muelu"]
+    out = [f for where, x in lists for f in _muelu_list(x, where)]
+    out += [_f(loc, v, None, rule=("muelu", k)) for loc, k, v in _leaves(deck["solver_params"])]
+    return out + [_f(loc, v, None, rule=("muelu", k)) for loc, k, v in _leaves(pl)]
+
+
+def _smoother_defs(pl: dict, where: str, top: bool):
+    """(type location, type, params location, params) of every smoother defined at one level; the
+    library default at the top level when none is."""
     found = False
     for side in ("", "pre ", "post "):
         t = pl.get(f"smoother: {side}type")
         if t is not None:
             found = True
-            yield f"{where}smoother: {side}type", t, pl.get(f"smoother: {side}params", {}) or \
-                pl.get("smoother: params", {})
-    if not found and not where.rstrip(" /").split(" / ")[-1].startswith("level "):
-        yield f"{where}smoother: type (default)", rules()["muelu"]["smoother_type_default"], pl.get("smoother: params", {})
-
-
-def _muelu(deck: dict) -> list[dict]:
-    """MueLu ParameterList, or with a split the Teko inverse library: each entry of
-    "Inverse Factory Library" with Type MueLu is checked like a MueLu list."""
-    pl = deck.get("precond_params", {})
-    if not deck.get("split"):
-        return _muelu_list(pl, "")
-    out = []
-    for name, sub in (pl.get("Inverse Factory Library") or {}).items():
-        if isinstance(sub, dict) and str(sub.get("Type", "")).lower() == "muelu":
-            out += _muelu_list({k: v for k, v in sub.items() if k != "Type"}, f"Inverse Factory Library / {name} / ")
-    return out
+            pkey = f"smoother: {side}params" if f"smoother: {side}params" in pl else "smoother: params"
+            yield f"{where}smoother: {side}type", t, f"{where}{pkey}", pl.get(pkey) or {}
+    if not found and top:
+        yield (f"{where}smoother: type (default)", rules()["muelu"]["smoother_type_default"],
+               f"{where}smoother: params", pl.get("smoother: params") or {})
 
 
 def _muelu_list(pl: dict, where0: str) -> list[dict]:
     R = rules()["muelu"]
-    levels = [(where0, pl)] + [(f"{where0}{k} / ", v) for k, v in pl.items()
-                               if k.startswith("level ") and isinstance(v, dict)]
     out = []
-    for where, lv in levels:
-        for loc, stype, params in _smoother_defs(lv, where):
+    levels = [(where0, pl, True)] + [(f"{where0}{k} / ", v, False) for k, v in pl.items()
+                                     if k.startswith("level ") and isinstance(v, dict)]
+    for where, lv, top in levels:
+        for tloc, stype, ploc, params in _smoother_defs(lv, where, top):
             st = R["smoother_types"].get(str(stype).upper())
             if st is None:
-                out.append(_f(loc, stype, "unknown", "no rule for this smoother type"))
+                out.append(_f(tloc, stype, "unknown", "no rule for this smoother type", rule=("muelu", "smoother: type")))
             elif st["status"] != "depends":
-                out.append(_f(loc, stype, st["status"], st["source"]))
-            elif st["depends_on"] == "relaxation: type":
-                rt = params.get("relaxation: type")
-                src = R["relaxation_types_source"]
-                if rt is None:
-                    rt, src = R["relaxation_type_default"], R["relaxation_type_default_source"] + "; " + src
-                out.append(_f(f"{loc} / relaxation: type", rt, R["relaxation_types"].get(rt, "unknown"), src))
-            else:  # RILUK
-                ft = params.get("fact: type", R["fact_type_default"])
-                out.append(_f(f"{loc} / fact: type", ft, R["fact_types"].get(ft, "unknown"), R["fact_types_source"]))
+                out.append(_f(tloc, stype, st["status"], st["source"], rule=("muelu", "smoother: type")))
+            else:  # RELAXATION -> "relaxation: type", RILUK -> "fact: type"
+                key = st["depends_on"]
+                table = R["sub_types"][key]
+                value, loc = params.get(key), f"{ploc} / {key}"
+                if value is None:
+                    value, loc = table["default"], f"{tloc} / {key} (default)"
+                out.append(_f(loc, value, table["values"].get(value, "unknown"), table["source"], rule=("muelu", key)))
     m = R["mis2_needs_symmetrized_graph"]
     col = pl.get("aggregation: coloring algorithm")
     sym = pl.get("aggregation: symmetrize graph after dropping", "no symmetrization")
@@ -177,122 +174,86 @@ def _muelu_list(pl: dict, where0: str) -> list[dict]:
                       "Dirichlet\" true)"))
     for k, v in pl.items():
         if k.startswith(R["exempt_prefix"]):
-            out.append(_f(where0 + k, v, "exempt", "coarsest level: host or GPU allowed"))
+            out.append(_f(where0 + k, v, "exempt", COARSE))
+    for k, r in rules()["setup_rules"]["muelu"].items():  # library defaults of the host-setup keys
+        if "default" in r and k not in pl:
+            out.append(_f(f"{where0}{k} (default)", r["default"], None, rule=("muelu", k)))
     return out
 
 
-def _walk(d: dict, path: str = ""):
-    """(location, key, value) for every leaf of a nested parameter dict."""
-    for k, v in d.items():
-        if isinstance(v, dict):
-            yield from _walk(v, f"{path}{k} / ")
-        else:
-            yield f"{path}{k}", k, v
-
-
-def _extra(deck: dict, setup_measured: bool) -> list[dict]:
-    """Do-not-try values, and host setup options (refused when the setup is measured, k > 0; allowed when
-    k = 0). Setup rules with a "default" also check the library default when the deck does not set the key."""
-    R, lib, out = rules(), deck["lib"], []
-    params = {**deck.get("precond_params", {}), **deck.get("solver_params", {})}
-    if deck.get("blocks"):
-        params["blocks"] = {n: (b or {}).get("precond_params", {}) or {} for n, b in deck["blocks"].items()}
-    for loc, k, v in _walk(params):
-        if lib == "petsc":
-            k = k[len(_FIELDSPLIT.match(k).group(0)):]
-        r = R.get("do_not_try", {}).get(lib, {}).get(k)
-        if r and v in r:
-            out.append(_f(loc, v, "ruled_out", "", DO_NOT_TRY))
-        r = R.get("setup_rules", {}).get(lib, {}).get(k)
-        if r and v in r.get("host_only", []):
-            out.append(_host_setup(loc, v, r, setup_measured))
-    pl = deck.get("precond_params", {})
-    lists = [("", pl)]
-    if lib == "muelu" and deck.get("split"):  # one MueLu list per Teko inverse of Type MueLu
-        lists = [(f"Inverse Factory Library / {n} / ", x) for n, x in (pl.get("Inverse Factory Library") or {}).items()
-                 if isinstance(x, dict) and str(x.get("Type", "")).lower() == "muelu"]
-    for where, lp in lists:
-        for k, r in R.get("setup_rules", {}).get(lib, {}).items():
-            if "default" in r and k not in lp and r["default"] in r.get("host_only", []):
-                out.append(_host_setup(f"{where}{k} (default)", r["default"], r, setup_measured))
-    return out
-
-
-def _host_setup(loc, v, r, setup_measured: bool) -> dict:
-    if setup_measured:
-        return _f(loc, v, "host_only", r["source"], "setup on the host: refused, the setup is measured (k > 0); "
-                                                    "choose a GPU value")
-    return _f(loc, v, "host_setup_unmeasured", r["source"], "setup on the host: allowed, the setup is not "
-                                                            "measured (k = 0)")
-
-
-REFUSED = ("host_only", "ruled_out", "invalid")
-DO_NOT_TRY = "on the do-not-try list"
+# ------------------------------------------------------------------ all libraries
+def _lists(rule, value, setup_measured: bool):
+    """(status, source, note) from the do-not-try list or the host setup rules, or None."""
+    if rule is None:
+        return None
+    lib, name = rule
+    if value in rules()["do_not_try"].get(lib, {}).get(name, []):
+        return "do_not_try", "", "on the do-not-try list"
+    r = rules()["setup_rules"].get(lib, {}).get(name)
+    if r and value in r.get("host_only", []):
+        return "host_setup", r["source"], ("setup on the host: refused, the setup is measured (k > 0); choose a "
+                                           "GPU value" if setup_measured else
+                                           "setup on the host: allowed, the setup is not measured (k = 0)")
+    return None
 
 
 def classify(deck: dict, setup_measured: bool = False) -> list[dict]:
-    base = {"hypre": _hypre, "petsc": _petsc, "muelu": _muelu}[deck["lib"]](deck)
-    # smoother values already classified: mark ruled-out ones
-    ro = rules().get("do_not_try", {}).get(deck["lib"], {})
-    for f in base:
-        key = f["key"].split(" / ")[-1].split(":")[0] if deck["lib"] == "hypre" else f["key"].split(" / ")[-1]
-        if key in ro and f["value"] in ro[key]:
-            f.update(status="ruled_out", source="", note=DO_NOT_TRY)
-    out = list(base)
-    for e in _extra(deck, setup_measured):
-        same = [b for b in base if (b["key"] == e["key"] or e["key"].endswith(b["key"].split(" / ")[-1]))
-                and str(b["value"]) == str(e["value"])]
-        if not same:
-            out.append(e)
-        elif e["status"].startswith("host") and all(b["status"] not in REFUSED for b in same):
-            for b in same:  # a value the GPU rule allows can still be a host setup step (e.g. pc_type fieldsplit)
-                b.update(status=e["status"], source=e["source"], note=e["note"])
+    """One finding per parameter location: GPU rules, then the do-not-try list and the host setup rules
+    (the strictest status wins)."""
+    found: dict[str, dict] = {}
+    for f in {"hypre": _hypre, "petsc": _petsc, "muelu": _muelu}[deck["lib"]](deck):
+        if f["key"] not in found or RANK[f["status"]] > RANK[found[f["key"]]["status"]]:
+            found[f["key"]] = f
+    out = []
+    for f in found.values():
+        hit = _lists(f["rule"], f["value"], setup_measured)
+        if hit and RANK[hit[0]] > RANK[f["status"]]:
+            f.update(status=hit[0], source=hit[1], note=hit[2])
+        if f["status"] is not None:
+            out.append({k: v for k, v in f.items() if k != "rule"})
     return out
 
 
+def is_refused(f: dict, setup_measured: bool) -> bool:
+    return f["status"] in ("host_only", "do_not_try", "invalid") or (f["status"] == "host_setup" and setup_measured)
+
+
 def refused(deck: dict, setup_measured: bool = False) -> list[dict]:
-    return [f for f in classify(deck, setup_measured) if f["status"] in REFUSED]
+    return [f for f in classify(deck, setup_measured) if is_refused(f, setup_measured)]
 
 
-def host_only(deck: dict) -> list[dict]:  # kept for callers that only need the GPU rule
-    return [f for f in classify(deck) if f["status"] == "host_only"]
-
-
+# ------------------------------------------------------------------ catalogue view
 _SMOOTHER_KEYS = ("smoother: type", "smoother: pre type", "smoother: post type")
 
 
 def value_status(lib: str, key: str, value) -> str | None:
-    """GPU status of one value of one key, for the catalogue view: gpu | depends | host_only | do_not_try |
-    host_setup (allowed only when k = 0) | exempt (coarsest level) | unknown; None when no rule covers the key
-    (no tag shown). lib: hypre | muelu (MueLu and Ifpack2 keys) | petsc."""
-    R = rules()
-    if value in R.get("do_not_try", {}).get(lib, {}).get(key, []):
-        return "do_not_try"
-    sr = R.get("setup_rules", {}).get(lib, {}).get(key)
+    """GPU status of one value of one key, for the catalogue view (statuses above); None when no rule
+    covers the key. lib: hypre | muelu (MueLu and Ifpack2 keys) | petsc."""
+    hit = _lists((lib, key), value, False)
+    if hit:
+        return hit[0]
+    sr = rules()["setup_rules"].get(lib, {}).get(key)
     if sr is not None:
-        return "host_setup" if value in sr.get("host_only", []) else "gpu" if value in sr.get("gpu", []) else "unknown"
+        return "gpu" if value in sr.get("gpu", []) else "unknown"
     if lib != "muelu":
         return None
-    M = R["muelu"]
+    M = rules()["muelu"]
     if key.startswith(M["exempt_prefix"]):
         return "exempt"
     if key in _SMOOTHER_KEYS:
         st = M["smoother_types"].get(str(value).upper())
         return st["status"] if st else "unknown"
-    if key == "relaxation: type":
-        return M["relaxation_types"].get(value, "unknown")
-    if key == "fact: type":
-        return M["fact_types"].get(value, "unknown")
+    if key in M["sub_types"]:
+        return M["sub_types"][key]["values"].get(value, "unknown")
     return None
 
 
 def show(lib: str) -> str:
-    """Human-readable rules for one library (sma-tools params LIB --gpu): GPU support of values,
-    host setup options (allowed when k = 0, refused when k > 0), the do-not-try list."""
+    """Human-readable rules for one library (sma-tools params LIB --gpu)."""
     R = rules()
     d = {lib: R[lib]}
-    if lib in R.get("setup_rules", {}):
-        d["setup_on_host (allowed when k = 0, refused when k > 0)"] = R["setup_rules"][lib]
-    if lib in R.get("do_not_try", {}):
+    if lib in R["setup_rules"]:
+        d["host_setup (allowed when k = 0, refused when k > 0)"] = R["setup_rules"][lib]
+    if lib in R["do_not_try"]:
         d["do_not_try (refused)"] = R["do_not_try"][lib]
     return yaml.safe_dump(d, sort_keys=False, width=110, allow_unicode=True)

@@ -7,9 +7,10 @@ same library; a request for another library stops the current driver and starts 
 under "driver_load" so the cost of switching libraries is visible in the journal.
 
 Queue directory layout (shared filesystem between the login node and the GPU node):
-  requests/<id>.req   written atomically by `sma-tools run` (tmp + rename)
+  requests/<id>.req   written atomically by `sma-tools run` (tmp + rename); key `out` = result path
   done/<id>.req       processed requests
-  results/<id>.json   written by the driver (or by the dispatcher on driver failure)
+  <out>               the result json (runs/<id>/result.json), written by the driver (or by the
+                      dispatcher on driver failure)
   <out dir>/lib.log   the library's own output during that request (driver stdout lines that are not
                       protocol lines, and stderr): MueLu hierarchy tables, hypre/PETSc prints...
   drivers/<lib>.json  load statistics of each driver start (read/upload time)
@@ -32,7 +33,9 @@ import time
 from collections import deque
 from pathlib import Path
 
-LIBS = ("hypre", "muelu", "petsc")
+from ..deck import LIBS
+from .control import IDLE_TIMEOUT
+
 CAPTURE_MAX_LINES = 20000
 
 
@@ -60,6 +63,7 @@ class Driver:
         self.lib, self.exe, self.system, self.queue = lib, exe, system, queue
         self.launcher = launcher
         self.proc: subprocess.Popen | None = None
+        self.log = None  # drivers/<lib>.stderr.log, open while the driver runs
         self.stderr_tail: deque[str] = deque(maxlen=60)
         self.lines: deque[str] = deque()
         self.cv = threading.Condition()
@@ -105,7 +109,9 @@ class Driver:
         self.stderr_tail.clear()
         self.lines.clear()
 
-        def err_sink(line, f=open(log, "a")):
+        self.log = open(log, "a")
+
+        def err_sink(line, f=self.log):
             f.write(line + "\n"); f.flush()
             with self.cv:
                 self.stderr_tail.append(line)
@@ -150,6 +156,9 @@ class Driver:
             except Exception:
                 self.proc.kill()
         self.proc = None
+        if self.log is not None:
+            self.log.close()
+            self.log = None
 
 
 def main(argv=None):
@@ -157,13 +166,13 @@ def main(argv=None):
     p.add_argument("--system", required=True)
     p.add_argument("--queue", required=True)
     p.add_argument("--bin", required=True, help="directory with sma_hypre, sma_muelu, sma_petsc")
-    p.add_argument("--idle-timeout", type=float, default=1800)  # seconds
+    p.add_argument("--idle-timeout", type=float, default=IDLE_TIMEOUT)  # seconds
     p.add_argument("--launcher", default="",
                    help="prefix for driver processes, e.g. 'srun -n1' inside a Slurm job "
                         "(each driver is its own 1-rank MPI job step; only one runs at a time)")
     a = p.parse_args(argv)
     queue = Path(a.queue)
-    for d in ("requests", "done", "results", "drivers"):
+    for d in ("requests", "done", "drivers"):
         (queue / d).mkdir(parents=True, exist_ok=True)
     drivers = {lib: Driver(lib, Path(a.bin) / f"sma_{lib}", Path(a.system), queue, a.launcher.split()) for lib in LIBS}
     last_activity = time.time()
@@ -191,7 +200,7 @@ def main(argv=None):
                 continue
             req = reqs[0]
             kv = read_kv(req)
-            lib, out = kv.get("lib"), Path(kv.get("out", queue / "results" / (req.stem + ".json")))
+            lib, out = kv.get("lib"), Path(kv["out"])
             state = f"running {req.stem} ({lib})"
             heartbeat()
             t0 = time.time()
@@ -209,8 +218,7 @@ def main(argv=None):
                     except Exception as e:  # not caused by the config: not charged to the budget
                         raise InfraError(str(e)) from e
                     load_info = json.loads((queue / "drivers" / f"{lib}.json").read_text())
-                log = out.parent / "lib.log" if out.name == "result.json" else out.with_suffix(".lib.log")
-                done = d.request(req, float(kv.get("timeout", 900)), log)
+                done = d.request(req, float(kv.get("timeout", 900)), out.parent / "lib.log")
                 if load_info is not None and out.exists():
                     res = json.loads(out.read_text())
                     res["driver_load"] = load_info

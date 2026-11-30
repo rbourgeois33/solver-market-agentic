@@ -1,89 +1,57 @@
-"""sma-tools: command line toolbox used by humans and agents."""
+"""sma-tools: the toolbox of the agent, also usable by hand (README, "Running a campaign by hand")."""
 import argparse
+import json
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 
-def cmd_spack_env(a):
-    from .spackenv import render
-    print(render(a.machine, a.cuda_arch, a.jobs, a.force))
-
-
-def cmd_convert(a):
-    import json
-    from .convert import convert
-    print(json.dumps(convert(a.matrix, a.rhs, a.out, a.force), indent=2))
-
-
-def cmd_analyze(a):
-    import json
-    from pathlib import Path
-    from .analyze import ANALYSIS_VERSION, analyze, summary
-    from .convert import sha256
-    out = Path(a.out) if a.out else Path(a.csr).with_name("analysis.json")
-    h = sha256(Path(a.csr))
-    old = json.loads(out.read_text()) if out.exists() else None
-    if (not a.force and old and old.get("csr_sha256") == h
-            and old.get("analysis_version", 1) >= ANALYSIS_VERSION
-            and ("eigen_estimates" in old or not a.eigs)):
-        print(summary(old))
-        print(f"full report: {out} (already analysed: same A.csr; --force to redo)")
-        return
-    r = analyze(a.csr, eigs=a.eigs)
-    r["csr_sha256"] = h
-    out.write_text(json.dumps(r, indent=2) + "\n")
-    print(summary(r))
-    print(f"full report: {out}")
+def cmd_prepare(a):
+    from . import slurm
+    if a.mode == "local":
+        from .analyze import prepare, summary
+        r = prepare(a.matrix, a.rhs, a.out, a.eigs, a.force)
+        print(json.dumps({k: v for k, v in r["system"].items() if k != "timings_s"}, indent=1))
+        print(summary(r["analysis"]))
+        print(f"system ready: {Path(a.out).resolve()}")
+        return 0
+    cmd = ["sma-tools", "prepare", str(Path(a.matrix).resolve()), "--out", str(Path(a.out).resolve()),
+           "--rhs", a.rhs if a.rhs in ("ones", "zeros") else str(Path(a.rhs).resolve()), "--mode", "local",
+           *(["--eigs"] if a.eigs else []), *(["--force"] if a.force else [])]
+    return slurm.run_and_wait("cpu", cmd, f"sma-prepare-{Path(a.out).name}")
 
 
 def cmd_split_stats(a):
     """Exact per-block statistics of one split (e.g. to check a boundary read in the analysis zoom)."""
-    import json
-    from pathlib import Path
     from .analyze import block_stats
     from .csr_io import read_csr
     csr = Path(a.system) / "A.csr" if Path(a.system).is_dir() else Path(a.system)
+    names = None
     if a.deck:
         from . import deck as deckmod
         sp = deckmod.load(a.deck).get("split") or {}
         if not sp:
             raise SystemExit(f"{a.deck} has no split:")
-        names = list(sp)
-        at = [r[0] for r in list(sp.values())[1:]]
+        names, at = list(sp), [r[0] for r in list(sp.values())[1:]]
     else:
         at = [int(x) for x in a.at.split(",")]
-        names = None
-    A = read_csr(csr, mmap=False)
-    r = block_stats(A, at)
-    if names:
-        old = [b["name"] for b in r["blocks"]]
-        ren = dict(zip(old, names))
-        for b in r["blocks"]:
-            b["name"] = ren[b["name"]]
-        for c in r["coupling"]:
-            c["from"], c["to"] = ren[c["from"]], ren[c["to"]]
-    print(json.dumps(r, indent=1))
+    print(json.dumps(block_stats(read_csr(csr, mmap=False), at, names), indent=1))
 
 
 def _campaign(a):
-    import os
     from .campaign_state import Campaign
     c = a.campaign or os.environ.get("SMA_CAMPAIGN")
     if not c:
-        raise SystemExit("--campaign (or SMA_CAMPAIGN) is required")
+        raise SystemExit("--campaign DIR (or export SMA_CAMPAIGN=DIR) is required")
     return Campaign(c)
 
 
 def cmd_campaign_init(a):
     from .campaign_state import Campaign
-    c = Campaign.init(a.dir, a.system, a.budget, a.tol, a.solves_per_setup, a.libs.split(","),
-                      a.krylov.split(","), a.amg.split(","), a.mem_limit_gb, a.setup_repeats, a.solve_repeats, a.warmup)
-    print(f"campaign ready: {c.dir}")
+    print(f"campaign ready: {Campaign.init(a.dir, a).dir}")
 
 
 def cmd_run(a):
-    import json
     from .campaign_state import short
     from .deck import DeckError
     c = _campaign(a)
@@ -95,23 +63,19 @@ def cmd_run(a):
 
 
 def cmd_status(a):
-    import json
     from .campaign_state import short
     c = _campaign(a)
-    j = c.journal()
-    best = c.best()
+    j, best = c.journal(), c.best()
     print(json.dumps({"budget": c.params["budget"], "used": c.used(), "remaining": c.remaining(),
                       "valid_runs": sum(e["valid"] for e in j),
                       "best": short(best, c) if best else None, "params": c.params}, indent=2))
 
 
 def cmd_worker(a):
-    import json
     from .worker import control
     c = _campaign(a)
     if a.action == "start":
-        r = control.start(c.dir, c.params["system"], a.mode, a.machine, a.time, a.idle_timeout,
-                          exclusive=not a.no_exclusive)
+        r = control.start(c.dir, c.params["system"], a.mode, a.time, a.idle_timeout, exclusive=not a.no_exclusive)
     elif a.action == "stop":
         r = control.stop(c.dir)
     else:
@@ -126,12 +90,8 @@ def cmd_report(a):
 
 
 def cmd_build(a):
-    import os
     from .build import build
-    machine = a.machine or os.environ.get("SMA_MACHINE")
-    if not machine:
-        raise SystemExit("--machine (or SMA_MACHINE) is required")
-    raise SystemExit(build(a.mode, machine, a.rebuild))
+    return build(a.mode, a.rebuild, a.step, a.drivers)
 
 
 def cmd_catalog(a):
@@ -150,44 +110,34 @@ def cmd_params(a):
 
 def cmd_shell(a):
     from .shell import run
-    raise SystemExit(run(_campaign(a).dir, a.script, a.timeout))
+    return run(_campaign(a).dir, a.script, a.timeout)
 
 
 def cmd_gpu_check(a):
-    import json
     from . import deck as deckmod
-    import os
-    from .gpu import classify
-    k = 0
-    if a.campaign or os.environ.get("SMA_CAMPAIGN"):
-        k = _campaign(a).params["solves_per_setup"]
-    print(json.dumps(classify(deckmod.load(a.deck), setup_measured=k > 0), indent=1))
+    from .gpu import classify, is_refused
+    k = _campaign(a).params["solves_per_setup"] if (a.campaign or os.environ.get("SMA_CAMPAIGN")) else 0
+    findings = classify(deckmod.load(a.deck), setup_measured=k > 0)
+    for f in findings:
+        f["refused"] = is_refused(f, k > 0)
+    print(json.dumps(findings, indent=1))
 
 
 def main(argv=None):
+    from .deck import LIBS
     p = argparse.ArgumentParser(prog="sma-tools", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
+    mode = dict(choices=["slurm", "local"], default="slurm",
+                help="slurm: in a Slurm job, waiting for it (default); local: on this machine")
 
-    s = sub.add_parser("spack-env", help="render the spack environment for this machine")
-    s.add_argument("--machine", required=True)
-    s.add_argument("--cuda-arch", help="e.g. 90; default: detected with nvidia-smi")
-    s.add_argument("--jobs", type=int, default=24)
-    s.add_argument("--force", action="store_true")
-    s.set_defaults(func=cmd_spack_env)
-
-    s = sub.add_parser("convert", help="convert matrix (+rhs) to the fast binary format")
-    s.add_argument("--matrix", required=True, help=".mtx, PETSc binary or .csr")
-    s.add_argument("--rhs", default="ones", help="file (.mtx, PETSc binary, .vec) or 'ones'/'zeros'")
-    s.add_argument("--out", required=True, help="output system directory")
-    s.add_argument("--force", action="store_true", help="convert even if --out already holds this system")
-    s.set_defaults(func=cmd_convert)
-
-    s = sub.add_parser("analyze", help="matrix properties and tuning hints")
-    s.add_argument("csr", help="A.csr file")
+    s = sub.add_parser("prepare", help="matrix file -> system directory (binary CSR + analysis), in a CPU job")
+    s.add_argument("matrix", help="MatrixMarket (.mtx), PETSc binary or .csr")
+    s.add_argument("--out", required=True, help="system directory to write")
+    s.add_argument("--rhs", default="ones", help="ones (default) | zeros | file (.mtx, PETSc binary, .vec)")
     s.add_argument("--eigs", action="store_true", help="also Lanczos eigenvalue estimates (slower)")
-    s.add_argument("--out", help="json report path (default: analysis.json next to A.csr)")
-    s.add_argument("--force", action="store_true", help="analyse even if the report matches this A.csr")
-    s.set_defaults(func=cmd_analyze)
+    s.add_argument("--force", action="store_true", help="redo even if the directory holds this system")
+    s.add_argument("--mode", **mode)
+    s.set_defaults(func=cmd_prepare)
 
     s = sub.add_parser("split-stats", help="exact per-block statistics of a split (contiguous row blocks)")
     s.add_argument("system", help="system directory (or its A.csr)")
@@ -196,28 +146,17 @@ def main(argv=None):
     g.add_argument("--deck", help="a deck with split: (its names are used)")
     s.set_defaults(func=cmd_split_stats)
 
-    s = sub.add_parser("campaign-init", help="create a campaign directory")
+    from .campaign_state import add_campaign_args
+    s = sub.add_parser("campaign-init", help="create a campaign directory (without an agent)")
     s.add_argument("dir")
-    s.add_argument("--system", required=True, help="converted system directory (A.csr, b.vec)")
-    s.add_argument("--budget", type=int, default=100, help="max number of configurations")
-    s.add_argument("--tol", type=float, default=1e-8, help="target TRUE relative residual")
-    s.add_argument("--solves-per-setup", type=int, default=0,
-                   help="k: cost = (t_setup + k t_solve)/k; 0 = solve time only")
-    s.add_argument("--libs", default="hypre,muelu,petsc")
-    s.add_argument("--krylov", default="cg,gmres,bicgstab")
-    s.add_argument("--amg", default="classical,aggregation")
-    s.add_argument("--mem-limit-gb", type=float, default=None, help="default: GPU capacity")
-    s.add_argument("--setup-repeats", type=int, default=None,
-                   help="timed setups per configuration (default: 1 if k = 0, else 5)")
-    s.add_argument("--solve-repeats", type=int, default=10, help="timed solves on the last setup")
-    s.add_argument("--warmup", type=int, default=1, help="untimed setup + solve before timing")
+    add_campaign_args(s)
     s.set_defaults(func=cmd_campaign_init)
 
     s = sub.add_parser("run", help="benchmark ONE deck (uses 1 unit of budget)")
     s.add_argument("deck")
     s.add_argument("--why", required=True, help="hypothesis this configuration tests")
     s.add_argument("--campaign")
-    s.add_argument("--timeout", type=float, default=900)
+    s.add_argument("--timeout", type=float, default=900, help="seconds for the run once started (default 900)")
     s.set_defaults(func=cmd_run)
 
     s = sub.add_parser("status", help="budget and best configuration so far")
@@ -229,27 +168,30 @@ def main(argv=None):
     s.set_defaults(func=cmd_report)
 
     s = sub.add_parser("build", help="build libraries (spack, cache reuse) + drivers + catalogues on this machine")
-    s.add_argument("--mode", choices=["slurm", "local"], default="slurm")
-    s.add_argument("--machine", help="machines/<name> profile (default: $SMA_MACHINE)")
+    s.add_argument("--mode", **mode)
+    s.add_argument("--drivers", action="store_true", help="rebuild only the drivers")
     s.add_argument("--rebuild", action="store_true", help="uninstall the GPU stack first (needs SMA_ALLOW_REBUILD=1)")
+    s.add_argument("--step", choices=["concretize", "install", "drivers"], help=argparse.SUPPRESS)  # inside the jobs
     s.set_defaults(func=cmd_build)
 
     s = sub.add_parser("catalog", help="build the parameter catalogues from the installed libraries (GPU node)")
-    s.add_argument("--launcher", default="", help="prefix for the drivers, e.g. 'srun --ntasks=1' in a Slurm job")
-    s.add_argument("--libs", default="hypre,muelu,petsc")
+    s.add_argument("--launcher", default=os.environ.get("SMA_DRIVER_LAUNCHER", ""),
+                   help="prefix for the drivers (default $SMA_DRIVER_LAUNCHER)")
+    s.add_argument("--libs", default=",".join(LIBS))
     s.add_argument("--parse-only", action="store_true",
                    help="rebuild the catalogues from the raw dumps already made (no driver run: no GPU needed)")
     s.set_defaults(func=cmd_catalog)
 
     s = sub.add_parser("params", help="every parameter a library accepts (names, types, defaults, docs)")
-    s.add_argument("lib", choices=["hypre", "muelu", "petsc"])
+    s.add_argument("lib", choices=LIBS)
     s.add_argument("--grep", help="regex on name or doc")
     s.add_argument("--section", help="hypre: amg|pcg|gmres|fgmres|bicgstab; muelu: muelu|ifpack2|belos[:Solver]|"
-                                     "amesos2; petsc: substring of the help section title")
+                                     "amesos2|teko; petsc: substring of the help section title")
     s.add_argument("--full", action="store_true", help="full doc text")
     s.add_argument("--all", action="store_true", help="also host-only / do-not-try values and options that only "
                                                      "exist with host-only types")
-    s.add_argument("--gpu", action="store_true", help="the GPU-support rules (values: gpu / host_only, with evidence) and the do-not-try list")
+    s.add_argument("--gpu", action="store_true", help="the GPU rules (with evidence), host setup options and the "
+                                                     "do-not-try list")
     s.set_defaults(func=cmd_params)
 
     s = sub.add_parser("shell", help="run a shell script confined to the campaign's decks/ and work/ (loops, sed, ...)")
@@ -258,27 +200,25 @@ def main(argv=None):
     s.add_argument("--timeout", type=float, default=600)
     s.set_defaults(func=cmd_shell)
 
-    s = sub.add_parser("gpu-check", help="classify a deck's values: gpu / host_only / ruled_out / unknown (no run)")
+    s = sub.add_parser("gpu-check", help="GPU status of every value of a deck, and whether it would be refused (no run)")
     s.add_argument("deck")
-    s.add_argument("--campaign", help="campaign (for k: host setup is refused when k = 0); default k = 0")
+    s.add_argument("--campaign", help="campaign, for k (host setup is refused when k > 0); default k = 0")
     s.set_defaults(func=cmd_gpu_check)
 
+    from .worker.control import IDLE_TIMEOUT
     s = sub.add_parser("worker", help="start/stop/status of the GPU bench worker")
     s.add_argument("action", choices=["start", "stop", "status"])
     s.add_argument("--campaign")
     s.add_argument("--mode", choices=["slurm", "local"], default="slurm")
-    s.add_argument("--machine", default=None)
-    s.add_argument("--time", default="02:00:00", help="slurm time limit")
-    s.add_argument("--idle-timeout", type=int, default=1800)
+    s.add_argument("--time", default="02:00:00", help="Slurm time limit (default 2 h)")
+    s.add_argument("--idle-timeout", type=int, default=IDLE_TIMEOUT,
+                   help=f"exit after this many idle seconds (default {IDLE_TIMEOUT})")
     s.add_argument("--no-exclusive", action="store_true",
-                   help="share the node (tests only; benchmarks are exclusive by default)")
+                   help="share the node (cheaper, noisier; benchmarks are exclusive by default)")
     s.set_defaults(func=cmd_worker)
 
     a = p.parse_args(argv)
-    if getattr(a, "machine", "x") is None:
-        import os
-        a.machine = os.environ.get("SMA_MACHINE")
-    a.func(a)
+    return a.func(a) or 0
 
 
 if __name__ == "__main__":

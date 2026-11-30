@@ -1,9 +1,10 @@
 """sma campaign: run an agent on a tuning campaign until it is done.
 
-    sma campaign DIR --system SYSDIR [campaign-init options] --agent claude --model MODEL
-                     [--mode slurm|local] [--no-exclusive] [--max-sessions N]
+    sma campaign DIR --system SYSDIR [--budget N --tol T --solves-per-setup K ...]
+                     [--agent claude|cmd:TEMPLATE] [--model M] [--mode slurm|local] [--no-exclusive]
 
-1. Creates the campaign (or resumes it if DIR/campaign.json exists).
+1. Creates the campaign, or resumes it if DIR/campaign.json exists: the campaign parameters are then
+   those of campaign.json, except --budget, which may be changed (e.g. raised to continue).
 2. Writes the agent's prompt (prompts/agent.md, filled in) and its permissions
    (DIR/.claude/settings.json: sma-tools, read-only commands, Slurm queries (cluster) or nvidia-smi
    (local), reading the campaign / repo docs / installed libraries and sources, writing only in DIR,
@@ -32,13 +33,14 @@ import threading
 import time
 from pathlib import Path
 
-from . import REPO_DIR, sma_work
-from .campaign_state import Campaign
+from . import REPO_DIR, slurm, sma_work
+from .campaign_state import CAMPAIGN_ARGS, Campaign, add_campaign_args
 from .worker import control
 
 DOC_DOMAINS = ["hypre.readthedocs.io", "petsc.org", "trilinos.github.io", "docs.trilinos.org",
                "github.com", "raw.githubusercontent.com", "gitlab.com"]
 NO_PROGRESS_SESSIONS = 2
+IDLE_TIMEOUT = control.IDLE_TIMEOUT
 READ_ONLY_CMDS = ["cd", "pwd", "ls", "cat", "head", "tail", "grep", "wc", "echo", "sort", "uniq", "cut", "tr",
                   "diff", "comm", "column", "nl", "basename", "dirname", "realpath", "stat", "du", "date",
                   "true"]
@@ -73,8 +75,8 @@ def settings(cdir: Path, system: Path, mode: str) -> dict:
     allow += [f"WebFetch(domain:{d})" for d in DOC_DOMAINS]
     record = ["journal.jsonl", "campaign.json", "runs/**", "queue/**", "transcripts/**", ".claude/**", "note.md"]
     deny = [f"Edit({a(cdir)}/{r})" for r in record]
-    deny += ["Bash(sma-tools worker start:*)", "Bash(sma-tools worker stop:*)", "Bash(sma-tools campaign-init:*)",
-             "Bash(sma-tools catalog:*)"]
+    deny += [f"Bash(sma-tools {c}:*)" for c in ("worker start", "worker stop", "campaign-init", "catalog", "build",
+                                                 "prepare")]
     return {"permissions": {"allow": allow, "deny": deny, "defaultMode": "dontAsk"}}
 
 
@@ -99,7 +101,7 @@ def prompt(c: Campaign, mode: str, session: int) -> str:
         budget=p["budget"], campaign=c.dir, system=p["system"], nrows=sysmeta.get("nrows"), nnz=sysmeta.get("nnz"),
         tol=f"{p['tol']:g}", mem_limit=f"{lim / 2**30:.1f} GiB" if lim else "the GPU capacity",
         objective=objective, libs=", ".join(p["libs"]), krylov=", ".join(p["krylov"]), amg=", ".join(p["amg"]),
-        setup_repeats=p["setup_repeats"], solve_repeats=p["solve_repeats"], extra_tools=extra,
+        setup_repeats=p["setup_repeats"], solve_repeats=p["solve_repeats"], warmup=p.get("warmup", 1), extra_tools=extra,
         repo=REPO_DIR, share=sma_work() / "share" / "sma", session_note=note,
         setup_rule=("The setup is not measured here (k = 0): setup work on the host is allowed." if k == 0 else
                     "The setup is measured (k > 0), so it must run on the GPU too: host setup options are "
@@ -127,10 +129,10 @@ def agent_cmd(agent: str, model: str | None, prompt_file: Path, settings_file: P
 class WorkerKeeper(threading.Thread):
     """Starts a worker when a request is pending and none is alive."""
 
-    def __init__(self, c: Campaign, mode: str, machine: str, time_limit: str, idle: int, exclusive: bool, log):
+    def __init__(self, c: Campaign, mode: str, time_limit: str, idle: int, exclusive: bool, log):
         super().__init__(daemon=True)
-        self.c, self.mode, self.machine, self.time_limit, self.idle, self.exclusive = c, mode, machine, time_limit, idle, exclusive
-        self.log, self.stop_evt, self.starts = log, threading.Event(), 0
+        self.c, self.mode, self.time_limit, self.idle, self.exclusive = c, mode, time_limit, idle, exclusive
+        self.log, self.stop_evt = log, threading.Event()
 
     def alive(self) -> bool:
         st = control.status(self.c.dir)
@@ -150,9 +152,8 @@ class WorkerKeeper(threading.Thread):
         while not self.stop_evt.wait(15):
             try:
                 if reqs.exists() and any(reqs.glob("*.req")) and not self.alive():
-                    info = control.start(self.c.dir, self.c.params["system"], self.mode, self.machine,
-                                         self.time_limit, self.idle, self.exclusive)
-                    self.starts += 1
+                    info = control.start(self.c.dir, self.c.params["system"], self.mode, self.time_limit,
+                                         self.idle, self.exclusive)
                     self.log(f"worker started: {info}")
             except BaseException as e:  # keep the keeper alive; the request then times out as infra error
                 self.log(f"worker start failed: {e}")
@@ -162,10 +163,9 @@ class WorkerKeeper(threading.Thread):
 def finalize(c: Campaign, end_reason: str, sessions: list[dict], log) -> None:
     from .report import report
     try:
-        png, md = report(str(c.dir))
+        report(str(c.dir))
     except Exception as e:
         log(f"report failed: {e}")
-        png = md = None
     best = c.best()
     if best:
         (c.dir / "best.yaml").write_text((c.dir / "runs" / best["id"] / "deck.yaml").read_text())
@@ -203,44 +203,44 @@ def finalize(c: Campaign, end_reason: str, sessions: list[dict], log) -> None:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="sma campaign", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("dir")
-    ap.add_argument("--system", help="converted system directory (required for a new campaign)")
-    ap.add_argument("--budget", type=int, default=100)
-    ap.add_argument("--tol", type=float, default=1e-8)
-    ap.add_argument("--solves-per-setup", type=int, default=0)
-    ap.add_argument("--libs", default="hypre,muelu,petsc")
-    ap.add_argument("--krylov", default="cg,gmres,bicgstab")
-    ap.add_argument("--amg", default="classical,aggregation")
-    ap.add_argument("--mem-limit-gb", type=float, default=None)
-    ap.add_argument("--setup-repeats", type=int, default=None)
-    ap.add_argument("--solve-repeats", type=int, default=10)
-    ap.add_argument("--warmup", type=int, default=1)
-    ap.add_argument("--agent", default="claude", help="claude | cmd:TEMPLATE")
-    ap.add_argument("--model", default=None, help="model passed to the agent")
-    ap.add_argument("--mode", choices=["slurm", "local"], default="slurm")
-    ap.add_argument("--machine", default=os.environ.get("SMA_MACHINE"))
-    ap.add_argument("--no-exclusive", action="store_true", help="worker on a shared node (tests only)")
-    ap.add_argument("--worker-time", default="02:00:00", help="Slurm time limit of each worker job")
-    ap.add_argument("--idle-timeout", type=int, default=600, help="worker exits after this many idle seconds")
+    ap.add_argument("dir", help="campaign directory (created, or resumed if it holds campaign.json)")
+    add_campaign_args(ap)
+    ap.add_argument("--agent", default="claude", help="claude (Claude Code CLI, default) | cmd:TEMPLATE")
+    ap.add_argument("--model", default=None, help="model passed to the agent (default: the agent's default)")
+    ap.add_argument("--mode", choices=["slurm", "local"], default="slurm",
+                    help="slurm: the GPU worker is a Slurm job (default); local: a process on this machine")
+    ap.add_argument("--no-exclusive", action="store_true",
+                    help="worker on a shared GPU node: cheaper, noisier timings (tests)")
+    ap.add_argument("--worker-time", default="02:00:00", help="Slurm time limit of each worker job (default 2 h)")
+    ap.add_argument("--idle-timeout", type=int, default=IDLE_TIMEOUT,
+                    help=f"the worker exits after this many idle seconds (default {IDLE_TIMEOUT})")
     ap.add_argument("--note", help="text added to the agent's prompt in every session (e.g. a target to beat); "
                                    "saved in DIR/note.md, so a resume keeps it")
-    ap.add_argument("--max-sessions", type=int, default=20)
+    ap.add_argument("--max-sessions", type=int, default=20, help="max agent sessions (default 20)")
     a = ap.parse_args(argv)
 
     cdir = Path(a.dir).resolve()
+    if a.mode == "slurm":
+        slurm.machine_script("gpu")  # fails early without a machine profile
     if not (cdir / "campaign.json").exists():
-        if not a.system:
-            raise SystemExit("new campaign: --system is required")
-        Campaign.init(cdir, a.system, a.budget, a.tol, a.solves_per_setup, a.libs.split(","), a.krylov.split(","),
-                      a.amg.split(","), a.mem_limit_gb, a.setup_repeats, a.solve_repeats, a.warmup)
+        Campaign.init(cdir, a)
+    else:  # resume: campaign.json holds the parameters
+        p = json.loads((cdir / "campaign.json").read_text())
+        ignored = [f"--{k.replace('_', '-')}" for k in CAMPAIGN_ARGS if k not in ("budget", "system")
+                   and getattr(a, k) != ap.get_default(k)]
+        if a.system and Path(a.system).resolve() != Path(p["system"]):
+            ignored.append("--system")
+        if ignored:
+            print(f"resuming {cdir}: {', '.join(ignored)} ignored (parameters fixed in campaign.json)")
+        if a.budget != ap.get_default("budget") and a.budget != p["budget"]:
+            print(f"budget changed: {p['budget']} -> {a.budget}")
+            p["budget_history"] = p.get("budget_history", []) + [{"time": time.time(), "from": p["budget"]}]
+            p["budget"] = a.budget
+            (cdir / "campaign.json").write_text(json.dumps(p, indent=2) + "\n")
     c = Campaign(cdir)
     if a.note is not None:
         (cdir / "note.md").write_text(a.note.strip() + "\n")
     system = Path(c.params["system"])
-    if not (system / "analysis.json").exists():
-        raise SystemExit(f"{system}/analysis.json missing: run sma-tools analyze on a compute node first")
-    if a.mode == "slurm" and not a.machine:
-        raise SystemExit("--machine (or SMA_MACHINE) is required in slurm mode")
 
     (cdir / ".claude").mkdir(exist_ok=True)
     sfile = cdir / ".claude" / "settings.json"
@@ -258,7 +258,7 @@ def main(argv=None) -> int:
     env = dict(os.environ, SMA_CAMPAIGN=str(cdir), SMA_WORK=str(sma_work()),
                PATH=f"{REPO_DIR / 'bin'}:{os.environ.get('PATH', '')}")
     env.pop("SMA_ALLOW_REBUILD", None)
-    keeper = WorkerKeeper(c, a.mode, a.machine, a.worker_time, a.idle_timeout, not a.no_exclusive, log)
+    keeper = WorkerKeeper(c, a.mode, a.worker_time, a.idle_timeout, not a.no_exclusive, log)
     agent_proc: list[subprocess.Popen] = []
 
     def on_signal(signum, _frame):
@@ -280,9 +280,6 @@ def main(argv=None) -> int:
                 end_reason = "agent wrote DONE"
                 break
             summary_only = c.remaining() <= 0
-            if summary_only and n > first and sessions and sessions[-1].get("summary_only"):
-                end_reason = "budget exhausted"
-                break
             pfile = tdir / f"session-{n:02d}.prompt.md"
             text = prompt(c, a.mode, n)
             if summary_only:
@@ -339,6 +336,4 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "campaign":
-        sys.argv.pop(1)
     sys.exit(main())

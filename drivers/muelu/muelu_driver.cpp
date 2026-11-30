@@ -1,7 +1,7 @@
 // MueLu + Belos bench server on Tpetra (Kokkos CUDA node; Epetra is deprecated and not used).
-// Request keys: solver (Belos name), belos_xml, muelu_xml (written by sma/deck.py).
-// CG-family solvers get MueLu as LEFT preconditioner, all others as RIGHT preconditioner
-// (so GMRES's residual is the unpreconditioned one); request key "prec_side" overrides.
+// Request keys: solver (Belos name), prec_side (left | right), belos_xml, muelu_xml, split (sma/deck.py:
+// CG-family solvers get MueLu as LEFT preconditioner, the others RIGHT, so that GMRES and BiCGStab
+// monitor the unpreconditioned residual).
 // MueLu "half precision" (true): handled HERE, not by MueLu. Upstream it is implemented only in the
 // Stratimikos adapter (Thyra_MueLuPreconditionerFactory_def.hpp), which CreateTpetraPreconditioner
 // does not use (it accepts the key and ignores it). The driver does what that adapter does: float
@@ -30,6 +30,7 @@
 #include <Stratimikos_MueLuHelpers.hpp>
 #include <Teko_BlockedTpetraOperator.hpp>
 #include <Teko_InverseLibrary.hpp>
+#include <Teko_PreconditionerFactory.hpp>
 #include <Teko_TpetraInverseFactoryOperator.hpp>
 
 #include "sma_common.hpp"
@@ -149,7 +150,7 @@ struct MueLuDriver {
     std::string solver_name = rq.need("solver");
     auto belos_params = Teuchos::getParametersFromXmlFile(rq.need("belos_xml"));
     auto muelu_xml = rq.need("muelu_xml");
-    std::string side = rq.get("prec_side", solver_name.find("CG") != std::string::npos ? "left" : "right");
+    std::string side = rq.need("prec_side");
     std::vector<Block> split = read_split(rq, hA.nrows);
 
     RunStats st;
@@ -270,6 +271,8 @@ struct MueLuDriver {
 //   ifpack2.xml       Ifpack2::getValidParameters (smoother parameters, "smoother: params")
 //   belos_<i>.xml     getValidParameters() of every registered Belos solver (names in belos.txt)
 //   amesos2.txt       coarse direct solvers: name and whether this build provides it
+//   teko.txt          "type <name>": Teko block preconditioners; "inverse <name>": inverse types of an
+//                     inverse library built from Stratimikos with MueLu enabled (as for a split deck)
 // sma/catalog.py turns them into muelu.json.
 int catalog(const std::string& dir) {
   Teuchos::writeParameterListToXmlFile(*MueLu::MasterList::List(), dir + "/muelu_master.xml");
@@ -296,6 +299,17 @@ int catalog(const std::string& dir) {
   for (const char* n : {"KLU2", "Basker", "ShyLU_Basker", "Tacho", "cuSOLVER", "SuperLU", "SuperLUMT", "SuperLUDist",
                         "Umfpack", "Cholmod", "MUMPS", "PardisoMKL", "Lapack", "STRUMPACK", "CSS_MKL"})
     am << n << " " << (Amesos2::query(n) ? 1 : 0) << "\n";
+  std::ofstream tk(dir + "/teko.txt");
+  std::vector<std::string> types;
+  Teko::PreconditionerFactory::getPreconditionerFactoryNames(types);
+  for (auto& n : types) tk << "type " << n << "\n";
+  auto builder = Teuchos::rcp(new Stratimikos::DefaultLinearSolverBuilder);
+  Stratimikos::enableMueLu<SC, LO, GO, NO>(*builder);
+  std::ostringstream inv;
+  Teko::InverseLibrary::buildFromStratimikos(*builder)->PrintAvailableInverses(inv);
+  std::istringstream lines(inv.str());
+  for (std::string l; std::getline(lines, l);)  // one 'name = "<inverse>"' line per inverse, then its parameters
+    if (l.rfind("name = \"", 0) == 0) tk << "inverse " << l.substr(8, l.size() - 9) << "\n";
   fprintf(stderr, "muelu catalogue written to %s\n", dir.c_str());
   return 0;
 }

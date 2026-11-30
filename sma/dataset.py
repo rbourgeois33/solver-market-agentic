@@ -9,9 +9,12 @@ Layout of DATASET_DIR (a Hugging Face dataset repository):
   matrices/<name>/A.mtx.gz, b.mtx.gz (or rhs "ones"), A.csr + b.vec (binary CSR, sma/csr_io.py),
                                      info.json (provenance + analysis)
   best/<name>/<gpu>/k<k>_tol<tol>.yaml   the best deck, runnable with sma-tools run
+  excluded_runs.json                 {run_id: reason}: runs of a campaign that are never added (they
+                                     measured something else than their deck: driver bugs fixed since)
 
-Separate from campaigns (a campaign never writes here): `sma-dataset` (sma/dataset_cli.py) adds matrices
-and campaign results, builds the tables and card, and publishes to Hugging Face. See docs/dataset.md.
+Separate from campaigns (a campaign never writes here): `sma dataset` (sma/dataset_cli.py) downloads it,
+adds matrices and campaign results, builds the tables and card, and publishes to Hugging Face.
+See docs/dataset.md.
 
 Best = lowest cost among valid runs.
 """
@@ -20,15 +23,16 @@ from __future__ import annotations
 import datetime as dt
 import gzip
 import json
+import os
 import re
 import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 import yaml
 
-# Runs excluded because what they measured is not what their deck says (bugs fixed since).
-# MueLu "half precision" was ignored by the driver before 2026-11-27 07:33 (driver rebuild, commit 6eda3aa).
-HALF_PRECISION_FIX = dt.datetime(2026, 11, 27, 7, 33)
+DEFAULT_REPO = "moletteremi/solver-market-agentic-database"   # the project's public dataset
 
 RUN_FIELDS = ["matrix", "gpu", "k", "tol", "lib", "lib_version", "solver", "deck", "valid", "cost_s",
               "t_setup_median", "t_setup_min", "t_setup_max", "t_solve_median", "t_solve_min", "t_solve_max",
@@ -56,22 +60,19 @@ def _run_date(run_id: str) -> dt.datetime | None:
     return dt.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S") if m else None
 
 
+LOCAL_ROOTS = r"/(?:lustre|linkhome|gpfs\w*|home|tmp|scratch|work)/"
+
+
 def scrub(text: str) -> str:
     """Remove local paths (account, project, build dirs) from text that is published."""
     text = re.sub(r"/\S*?/spack-src/", "", text)  # library sources: keep packages/<pkg>/src/... only
-    return re.sub(r"(/(?:lustre|linkhome|gpfs\w*|home|tmp|scratch)\S*/)([^/\s\"']+)", r"\2", text)
+    return re.sub(rf"({LOCAL_ROOTS[:-1]}\S*/)([^/\s\"']+)", r"\2", text)
 
 
-def _clean_deck(deck: dict) -> dict:
-    d = {k: v for k, v in deck.items() if k not in ("comment", "why", "description")}
-    return d
-
-
-def _matrix_name(system: Path, ds: Path) -> str:
-    for m in _read_jsonl(ds / "matrices.jsonl"):
-        if m.get("system_sha256", {}).get("A.csr") == json.loads((system / "system.json").read_text())["sha256"]["A.csr"]:
-            return m["name"]
-    return system.name
+def _matrix_entry(ds: Path, csr_sha256: str) -> dict | None:
+    """The dataset entry of a matrix, by the sha256 of its binary CSR."""
+    return next((m for m in _read_jsonl(ds / "matrices.jsonl")
+                 if m.get("system_sha256", {}).get("A.csr") == csr_sha256), None)
 
 
 # ------------------------------------------------------------------ matrices
@@ -88,6 +89,16 @@ def _write_mtx_gz(A, out: Path, chunk: int = 4_000_000) -> None:
     tmp.replace(out)
 
 
+def _write_vec_mtx_gz(b, out: Path) -> None:
+    """MatrixMarket dense array (one column), gzip."""
+    import numpy as np
+    tmp = out.with_suffix(".tmp")
+    with gzip.open(tmp, "wb", compresslevel=6) as fo:
+        fo.write(f"%%MatrixMarket matrix array real general\n{b.size} 1\n".encode())
+        np.savetxt(fo, b, fmt="%.17g")
+    tmp.replace(out)
+
+
 def blocks_detected(ana: dict) -> dict:
     """Compact view of analysis.json `blocks`: per detector, the contiguous blocks [start, end)."""
     out = {}
@@ -100,30 +111,28 @@ def blocks_detected(ana: dict) -> dict:
     return out
 
 
-def add_matrix(system: str, ds_dir: str, name: str | None = None, origin: str = "",
-               also_from: list[str] | None = None, blocks: str = "", refresh: bool = False) -> str:
+def add_matrix(system: str, ds_dir: str, name: str | None = None, origin: str = "", blocks: str = "",
+               refresh: bool = False) -> str:
     """Package a converted system. MatrixMarket sources are gzipped as is; other sources (PETSc binary)
     are written as MatrixMarket from the converted CSR. Matrices are deduplicated on the CSR sha256: an
-    existing entry with the same matrix only gets `also_from` appended. refresh=True rewrites the entry
-    `name` (info.json, matrices.jsonl) from the system's current analysis, keeping origin/blocks/also_from
-    unless given."""
+    existing entry with the same matrix only gets `name` appended to its `also_from`. refresh=True
+    rewrites the entry `name` (info.json, matrices.jsonl) from the system's current analysis, keeping
+    origin/blocks/also_from unless given."""
     system, ds = Path(system), Path(ds_dir)
     meta = json.loads((system / "system.json").read_text())
     ana = json.loads((system / "analysis.json").read_text()) if (system / "analysis.json").exists() else {}
     name = name or system.name
-    for m in _read_jsonl(ds / "matrices.jsonl"):  # same matrix already in the dataset
-        if m.get("system_sha256", {}).get("A.csr") == meta["sha256"]["A.csr"]:
-            if refresh:
-                if m["name"] != name:
-                    raise ValueError(f"{system}: this matrix is {m['name']!r} in the dataset, not {name!r}")
-                origin = origin or m.get("origin", "")
-                blocks = blocks or m.get("blocks", "")
-                also_from = sorted(set(also_from or []) | set(m.get("also_from", [])))
-                break
-            m["also_from"] = sorted(set(m.get("also_from", [])) | {name, *(also_from or [])} - {m["name"]})
-            rows = [x if x["name"] != m["name"] else m for x in _read_jsonl(ds / "matrices.jsonl")]
-            _write_jsonl(ds / "matrices.jsonl", rows)
+    also_from: list[str] = []
+    m = _matrix_entry(ds, meta["sha256"]["A.csr"])
+    if m is not None:  # same matrix already in the dataset
+        if not refresh:
+            m["also_from"] = sorted(set(m.get("also_from", [])) | {name} - {m["name"]})
+            _write_jsonl(ds / "matrices.jsonl", [x if x["name"] != m["name"] else m
+                                                 for x in _read_jsonl(ds / "matrices.jsonl")])
             return m["name"]
+        if m["name"] != name:
+            raise ValueError(f"{system}: this matrix is {m['name']!r} in the dataset, not {name!r}")
+        origin, blocks, also_from = origin or m.get("origin", ""), blocks or m.get("blocks", ""), m.get("also_from", [])
     mdir = ds / "matrices" / name
     mdir.mkdir(parents=True, exist_ok=True)
     src = Path(meta["source_matrix"])
@@ -133,33 +142,29 @@ def add_matrix(system: str, ds_dir: str, name: str | None = None, origin: str = 
             shutil.copyfile(system / f, mdir / f".{f}.tmp")
             (mdir / f".{f}.tmp").replace(mdir / f)
         files[f"{f[0]}_binary"] = f"matrices/{name}/{f}"
-    if src.suffix == ".mtx":
-        out = mdir / "A.mtx.gz"
-        if not out.exists():
+    out = mdir / "A.mtx.gz"
+    if not out.exists():
+        if src.suffix == ".mtx":
             with open(src, "rb") as fi, gzip.open(out.with_suffix(".tmp"), "wb", compresslevel=6) as fo:
                 shutil.copyfileobj(fi, fo, 64 << 20)
             out.with_suffix(".tmp").replace(out)
-        files["A"] = f"matrices/{name}/A.mtx.gz"
-    else:
-        from .csr_io import read_csr
-        out = mdir / "A.mtx.gz"
-        if not out.exists():
+        else:
+            from .csr_io import read_csr
             _write_mtx_gz(read_csr(system / "A.csr"), out)
-        files["A"] = f"matrices/{name}/A.mtx.gz"
+    files["A"] = f"matrices/{name}/A.mtx.gz"
     rhs = meta.get("source_rhs", "ones")
     if rhs in ("ones", "zeros"):
         files["b"] = rhs
-    else:
-        out = mdir / "b.mtx.gz"
-        if not out.exists():
-            with open(rhs, "rb") as fi, gzip.open(out, "wb", compresslevel=6) as fo:
-                shutil.copyfileobj(fi, fo, 64 << 20)
+    else:  # whatever the source format: MatrixMarket, from the converted vector
+        from .csr_io import read_vec
+        if not (mdir / "b.mtx.gz").exists():
+            _write_vec_mtx_gz(read_vec(system / "b.vec"), mdir / "b.mtx.gz")
         files["b"] = f"matrices/{name}/b.mtx.gz"
     st = ana.get("structure", {})
     mtx_bytes = src.stat().st_size if src.suffix == ".mtx" else None
     info = {"name": name, "nrows": meta["nrows"], "nnz": meta["nnz"], "origin": origin, "files": files,
             "blocks": blocks, "blocks_detected": blocks_detected(ana),
-            "also_from": sorted(set(also_from or []) - {name}),
+            "also_from": sorted(set(also_from) - {name}),
             "source_file": src.name, "mtx_bytes": mtx_bytes, "mtx_gz_bytes": (mdir / "A.mtx.gz").stat().st_size,
             "system_sha256": meta["sha256"],
             "symmetric": ana.get("symmetry", {}).get("numerically_symmetric"),
@@ -179,46 +184,96 @@ def new_matrix(path: str, name: str, origin: str, blocks: str = "", rhs: str = "
     """The user's matrix file (MatrixMarket or PETSc binary) -> converted + analyzed system
     ($SMA_WORK/data/<name>) -> packaged in the dataset. Heavy: run on a compute node."""
     from . import sma_work
-    from .analyze import analyze
-    from .convert import convert, sha256
+    from .analyze import prepare
     system = sma_work() / "data" / name
-    convert(path, rhs, str(system))
-    res = analyze(str(system / "A.csr"))
-    res["csr_sha256"] = sha256(system / "A.csr")
-    (system / "analysis.json").write_text(json.dumps(res, indent=2) + "\n")
-    return add_matrix(str(system), ds_dir or str(sma_work() / "dataset"), name, origin, None, blocks)
+    prepare(path, rhs, str(system))
+    return add_matrix(str(system), ds_dir or str(sma_work() / "dataset"), name, origin, blocks)
 
 
-# ------------------------------------------------------------------ publish
-LOCAL_PATH = re.compile(r"/(lustre|linkhome|gpfs\w*|home|scratch)/")
-
-
-def publish(ds_dir: str, repo: str, retries: int = 3) -> None:
-    """Upload the dataset directory to a Hugging Face dataset repository with `hf upload-large-folder`
-    (resumable). The `hf` CLI comes from $SMA_HF_SETUP (shell commands, machine env.sh); the token from
-    `hf auth login` stored in $HF_HOME (default ~/.cache/huggingface). Refuses to upload if a published
-    text file still contains a local path."""
-    import os
-    import subprocess
+# ------------------------------------------------------------------ Hugging Face
+def hf(args: str, retries: int = 1) -> int:
+    """Run the `hf` CLI (from $SMA_HF_SETUP if the machine needs a module; token from `hf auth login`, in
+    $HF_HOME, default ~/.cache/huggingface). Proxy errors are transient: retried after 60 s."""
     import time
+    setup = os.environ.get("SMA_HF_SETUP", "")
+    hf_home = os.environ.get("HF_HOME") or str(Path.home() / ".cache" / "huggingface")
+    cmd = f"{setup + '; ' if setup else ''}export HF_HOME={hf_home}; hf {args}"
+    for attempt in range(1, retries + 1):
+        rc = subprocess.run(["bash", "-lc", cmd]).returncode
+        if rc == 0 or attempt == retries:
+            return rc
+        print(f"hf failed (attempt {attempt}/{retries}, rc={rc}): retrying in 60 s")
+        time.sleep(60)
+    return rc
+
+
+HEAVY = '"matrices/*/A.*" "matrices/*/b.*"'
+
+
+def pull(ds_dir: str, repo: str) -> None:
+    """Download the dataset's tables, card and matrix info (not the matrix files) into ds_dir: do this
+    before adding to it, so that a publish keeps what others published."""
+    if hf(f"download {repo} --repo-type dataset --local-dir {ds_dir} --exclude {HEAVY}", retries=3):
+        raise SystemExit("download failed: check the repository name and the network (proxy)")
+    print(f"{repo} -> {ds_dir}: {len(_read_jsonl(Path(ds_dir) / 'matrices.jsonl'))} matrices, "
+          f"{len(_read_jsonl(Path(ds_dir) / 'runs.jsonl'))} runs")
+
+
+def get(name: str, ds_dir: str, repo: str, out: str) -> Path:
+    """Download one matrix of the dataset and make it a system directory (A.csr, b.vec, system.json,
+    analysis.json) ready for a campaign, checking the sha256 of the binary files."""
+    from .convert import sha256
+    ds = Path(ds_dir)
+    if hf(f"download {repo} --repo-type dataset --local-dir {ds} --include 'matrices/{name}/*'", retries=3):
+        raise SystemExit("download failed: check the repository, the matrix name and the network")
+    mdir = ds / "matrices" / name
+    if not (mdir / "info.json").exists():
+        raise SystemExit(f"no matrix {name!r} in {repo} (sma dataset pull, then see matrices.jsonl)")
+    info = json.loads((mdir / "info.json").read_text())
+    system = Path(out)
+    system.mkdir(parents=True, exist_ok=True)
+    for f, h in info["system_sha256"].items():
+        if sha256(mdir / f) != h:
+            raise SystemExit(f"{mdir / f}: sha256 differs from info.json (incomplete download? run it again)")
+        (system / f).unlink(missing_ok=True)
+        (system / f).symlink_to((mdir / f).resolve())
+    (system / "system.json").write_text(json.dumps({
+        "source_matrix": f"hf://datasets/{repo}/matrices/{name}/A.csr", "source_rhs": info["files"]["b"],
+        "nrows": info["nrows"], "nnz": info["nnz"], "sha256": info["system_sha256"]}, indent=2) + "\n")
+    (system / "analysis.json").write_text(json.dumps({**info["analysis"], "csr_sha256": info["system_sha256"]["A.csr"]},
+                                                     indent=2) + "\n")
+    return system
+
+
+def _remote_missing(ds: Path, repo: str) -> list[str]:
+    """Matrices and runs published in `repo` that the local dataset lacks (they would be dropped)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        if hf(f"download {repo} matrices.jsonl runs.jsonl --repo-type dataset --local-dir {tmp} --quiet", retries=3):
+            raise SystemExit(f"cannot read the tables published in {repo} (network? new repository?): rerun, "
+                             "or pass --new if nothing was published there yet")
+        miss = [f"matrix {m['name']}" for m in _read_jsonl(Path(tmp) / "matrices.jsonl")
+                if m["name"] not in {x["name"] for x in _read_jsonl(ds / "matrices.jsonl")}]
+        local = {r["run_id"] for r in _read_jsonl(ds / "runs.jsonl")}
+        n = sum(1 for r in _read_jsonl(Path(tmp) / "runs.jsonl") if r["run_id"] not in local)
+        return miss + ([f"{n} runs"] if n else [])
+
+
+def publish(ds_dir: str, repo: str, new: bool = False) -> None:
+    """Upload the dataset directory with `hf upload-large-folder` (resumable). Refuses if a published text
+    file still contains a local path, or if the repository holds matrices or runs the local copy lacks."""
     ds = Path(ds_dir)
     build(ds_dir)
     leaks = [str(p.relative_to(ds)) for p in ds.rglob("*") if p.suffix in (".json", ".jsonl", ".md", ".yaml")
-             and ".cache" not in p.parts and LOCAL_PATH.search(p.read_text(errors="replace"))]
+             and ".cache" not in p.parts and re.search(LOCAL_ROOTS, p.read_text(errors="replace"))]
     if leaks:
         raise SystemExit(f"local paths in {leaks}: not published (see dataset.scrub)")
-    hf_home = os.environ.get("HF_HOME") or str(Path.home() / ".cache" / "huggingface")
-    setup = os.environ.get("SMA_HF_SETUP", "")
-    cmd = (f"{setup + '; ' if setup else ''}export HF_HOME={hf_home}; "
-           f"hf upload-large-folder {repo} {ds} --repo-type=dataset --num-workers=4")
-    for attempt in range(1, retries + 1):
-        rc = subprocess.run(["bash", "-lc", cmd]).returncode
-        if rc == 0:
-            print(f"published: https://huggingface.co/datasets/{repo}")
-            return
-        print(f"upload failed (attempt {attempt}/{retries}, rc={rc}): retrying in 60 s (proxy errors are transient)")
-        time.sleep(60)
-    raise SystemExit("upload failed: check `hf auth whoami` (with HF_HOME set) and the proxy")
+    missing = [] if new else _remote_missing(ds, repo)
+    if missing:
+        raise SystemExit(f"{repo} has {', '.join(missing)} that {ds} lacks: `sma dataset pull` first, then "
+                         "add your matrices / campaigns again")
+    if hf(f"upload-large-folder {repo} {ds} --repo-type=dataset --num-workers=4", retries=3):
+        raise SystemExit("upload failed: check `hf auth whoami` and the network (the upload resumes when rerun)")
+    print(f"published: https://huggingface.co/datasets/{repo}")
 
 
 # ------------------------------------------------------------------ runs
@@ -228,23 +283,25 @@ def add_campaign(campaign: str, ds_dir: str) -> tuple[int, int]:
     ds.mkdir(parents=True, exist_ok=True)
     params = json.loads((cdir / "campaign.json").read_text())
     system = Path(params["system"])
-    mname = _matrix_name(system, ds)
+    m = _matrix_entry(ds, json.loads((system / "system.json").read_text())["sha256"]["A.csr"])
+    mname = m["name"] if m else system.name
     rows = _read_jsonl(ds / "runs.jsonl")
     seen = {r["run_id"] for r in rows}
+    exclude = json.loads((ds / "excluded_runs.json").read_text()) if (ds / "excluded_runs.json").exists() else {}
     added = excluded = 0
     for e in _read_jsonl(cdir / "journal.jsonl"):
         r, deck = e.get("result", {}), e.get("deck", {})
         if e["id"] in seen or not e.get("charged", True) or r.get("infra_error"):
             continue
-        when = _run_date(e["id"])
-        pp = deck.get("precond_params") or {}
-        if deck.get("lib") == "muelu" and pp.get("half precision") and when and when < HALF_PRECISION_FIX:
+        if e["id"] in exclude:
             excluded += 1
             continue
+        when = _run_date(e["id"])
         row = {"matrix": mname, "gpu": r.get("gpu") or "unknown",
                "k": params["solves_per_setup"], "tol": params["tol"], "lib": deck.get("lib"),
                "lib_version": r.get("lib_version"), "solver": deck.get("solver"),
-               "deck": yaml.safe_dump(_clean_deck(deck), sort_keys=False), "valid": bool(e.get("valid")),
+               "deck": yaml.safe_dump({k: v for k, v in deck.items() if k != "comment"}, sort_keys=False),
+               "valid": bool(e.get("valid")),
                "cost_s": e.get("cost"),
                **{k: r.get(k) for k in ("t_setup_median", "t_setup_min", "t_setup_max", "t_solve_median",
                                         "t_solve_min", "t_solve_max", "iterations", "true_relres",
@@ -280,6 +337,11 @@ def build(ds_dir: str) -> list[dict]:
     for r in runs:
         groups.setdefault((r["matrix"], r["gpu"], r["k"], r["tol"]), []).append(r)
     best = []
+    tested: dict[tuple, int] = {}
+    allruns = _read_jsonl(ds / "runs.jsonl")
+    for r in allruns:
+        key = (r["matrix"], r["gpu"], r["k"], r["tol"])
+        tested[key] = tested.get(key, 0) + 1
     shutil.rmtree(ds / "best", ignore_errors=True)
     for (m, gpu, k, tol), rs in sorted(groups.items()):
         b = min(rs, key=lambda r: r["cost_s"])
@@ -293,11 +355,9 @@ def build(ds_dir: str) -> list[dict]:
                      "repeats_of_this_deck": len(same),
                      "cost_s_all_repeats": sorted(r["cost_s"] for r in same),
                      "deck": b["deck"], "deck_file": str(path.relative_to(ds)), "run_id": b["run_id"],
-                     "configs_tested": len([r for r in _read_jsonl(ds / "runs.jsonl")
-                                            if (r["matrix"], r["gpu"], r["k"], r["tol"]) == (m, gpu, k, tol)])})
+                     "configs_tested": tested[(m, gpu, k, tol)]})
     _write_jsonl(ds / "best.jsonl", best)
     # runs: the same readable columns first (viewer), raw seconds kept
-    allruns = _read_jsonl(ds / "runs.jsonl")
     _write_jsonl(ds / "runs.jsonl", [{"matrix": r["matrix"], "gpu": r["gpu"], **_readable(r),
                                      **{k: v for k, v in r.items() if k not in ("matrix", "gpu") and k not in READABLE}}
                                     for r in allruns])
@@ -313,7 +373,7 @@ def _card(ds: Path, best: list[dict]) -> str:
         "---",
         "license: cc-by-4.0",
         "pretty_name: GPU AMG solver configurations",
-        "tags: [sparse-matrix, linear-solver, algebraic-multigrid, gpu, hpc, cfd]",
+        "tags: [sparse-matrix, linear-solver, algebraic-multigrid, gpu, hpc]",
         "configs:",
         "- config_name: best",
         "  data_files: best.jsonl",
@@ -326,9 +386,9 @@ def _card(ds: Path, best: list[dict]) -> str:
         "",
         "# GPU AMG solver configurations",
         "",
-        "Sparse linear systems from CFD codes, and for each GPU every Krylov + algebraic multigrid configuration",
-        "that was benchmarked on them (hypre BoomerAMG, Trilinos MueLu, PETSc GAMG), with the fastest valid one",
-        "per matrix, GPU, solves-per-setup k and tolerance.",
+        "Sparse linear systems from applications (the origin of each is given), and for each GPU every Krylov +",
+        "algebraic multigrid configuration that was benchmarked on them (hypre BoomerAMG, Trilinos MueLu, PETSc GAMG),",
+        "with the fastest valid one per matrix, GPU, solves-per-setup k and tolerance.",
         "",
         "## Best configuration per matrix and GPU",
         "",
@@ -344,13 +404,13 @@ def _card(ds: Path, best: list[dict]) -> str:
               "|---|---|---|---|---|---|"]
     for m in mats:
         size = f"{m['mtx_bytes'] / 1e9:.2f} GB" if m.get("mtx_bytes") else f"{m.get('mtx_gz_bytes', 0) / 1e9:.2f} GB (gz)"
-        bd = m.get("blocks_detected", {}).get("coupling_stencil", {}).get("blocks")
+        bd = m.get("blocks_detected", {}).get("multi_feature", {}).get("blocks")
         bdt = ", ".join(f"{k} [{a}, {b})" for k, (a, b) in bd.items()) if bd else "-"
         lines.append(f"| {m['name']} | {m['nrows']:,} | {m['nnz']:,} | {size} | {bdt} | {m['origin']} |")
     lines += [
         "", f"{len(runs)} configurations in total, GPUs: {', '.join(gpus)}.", "",
         "## How a configuration is measured", "",
-        "- The matrix and right-hand side are uploaded once to the GPU; then 1 untimed warm-up (setup + solve),",
+        "- The matrix and right-hand side are uploaded once to the GPU; then untimed warm-up(s) (setup + solve),",
         "  S timed setups and N timed solves from x0 = 0 (`setup_repeats`, `solve_repeats`); medians are used.",
         "- `cost_s` = (t_setup + k t_solve) / k with k = solves per setup; k = 0 means the solve time only.",
         "- `valid`: the TRUE relative residual ||b - A x|| / ||b||, recomputed in double on the host, is <= `tol`",
@@ -365,7 +425,7 @@ def _card(ds: Path, best: list[dict]) -> str:
         "  format in solver-market-agentic `sma/csr_io.py`), right-hand side, `info.json`.",
         "",
         "A deck uses each library's own parameter names; it runs with the `solver-market-agentic` tools",
-        "(`sma-tools run DECK`). Library versions: see `lib_version` (hypre 3.2.1, Trilinos 17.3.0, PETSc 3.26.1).",
+        "(`sma dataset get MATRIX`, then `sma-tools run DECK`). Library versions: see `lib_version`.",
         "",
     ]
     return "\n".join(lines)

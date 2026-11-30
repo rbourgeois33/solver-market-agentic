@@ -30,7 +30,7 @@ def sha256(path: Path, chunk: int = 1 << 24) -> str:
     return h.hexdigest()
 
 
-def _petsc_int_width(path: Path, header_n: int, nz: int, nrows: int) -> int:
+def _petsc_int_width(path: Path, nz: int, nrows: int) -> int:
     """PETSc binary ints are 32-bit unless PETSc was built with 64-bit indices: infer from size. The file
     may continue after the matrix with other PETSc objects (some applications append the right-hand side
     Vec): then the matrix must be followed by a Vec class id."""
@@ -59,7 +59,7 @@ def read_petsc_mat(path: Path) -> sp.csr_matrix:
             if hdr[0] != PETSC_MAT_ID:
                 raise ValueError(f"{path}: not a PETSc Mat binary (classid {hdr[0]})")
             m, n, nz = int(hdr[1]), int(hdr[2]), int(hdr[3])
-        w = _petsc_int_width(path, 4, nz, m)
+        w = _petsc_int_width(path, nz, m)
         f.seek(4 * w)
         it = ">i4" if w == 4 else ">i8"
         rowlen = np.fromfile(f, it, m).astype(np.int64)
@@ -80,20 +80,6 @@ def read_petsc_vec(path: Path) -> np.ndarray:
             f.seek(0)
             n = int(np.fromfile(f, ">i8", 2)[1])
         return np.fromfile(f, ">f8", n).astype("<f8")
-
-
-def peek_nrows(path: Path) -> int:
-    """Number of rows from the header only (MatrixMarket or PETSc binary, 32/64-bit header)."""
-    if _detect(path) == "mtx":
-        with open(path) as f:
-            for line in f:
-                if not line.startswith("%"):
-                    return int(line.split()[0])
-    with open(path, "rb") as f:
-        head = f.read(32)
-    if int.from_bytes(head[:4], "big") == PETSC_MAT_ID:
-        return int.from_bytes(head[4:8], "big")
-    return int.from_bytes(head[8:16], "big")
 
 
 def _detect(path: Path) -> str:

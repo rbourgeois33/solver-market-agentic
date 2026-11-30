@@ -1,81 +1,85 @@
-"""sma-dataset: the public dataset (matrices + every configuration run + best per GPU), separate from
-campaigns. Bring your own matrices; nothing here generates them.
+"""sma dataset: the public dataset (matrices + every configuration run + best per GPU), separate from
+campaigns. Bring your own matrices; nothing here generates them. See docs/dataset.md.
 
-  sma-dataset add-matrix FILE --name NAME --origin TEXT [--blocks TEXT] [--rhs ones|zeros|FILE]
-      FILE: MatrixMarket (.mtx) or PETSc binary (32/64-bit indices, a trailing Vec is ignored).
-      Submits one CPU job: convert + analyze into $SMA_WORK/data/NAME, then package into the dataset.
-  sma-dataset refresh-matrix NAME [--system DIR]  rewrite NAME's info from its system's current analysis.json
-                                               (re-analyze first with `sma-tools analyze` in a job; light)
-  sma-dataset add-campaign CAMPAIGN_DIR...     add the configurations a campaign ran (light, login node)
-  sma-dataset build                            regenerate best.jsonl, best/ and the card README.md
-  sma-dataset publish [--repo OWNER/NAME]      upload to the Hugging Face dataset repo ($SMA_HF_REPO)
-All take --dir DIR (default $SMA_WORK/dataset).
+  sma dataset pull                          download the tables, card and matrix info (not the matrix files)
+  sma dataset get NAME [--out DIR]          download one matrix as a system directory ready for a campaign
+  sma dataset add-matrix FILE --name NAME --origin TEXT [--blocks TEXT] [--rhs ones|zeros|FILE]
+                                            convert + analyze (a CPU job) and package your matrix
+  sma dataset refresh-matrix NAME           rewrite NAME's info from its system's current analysis.json
+  sma dataset add-campaign CAMPAIGN_DIR...  add the configurations a campaign ran
+  sma dataset build                         regenerate best.jsonl, best/ and the card README.md
+  sma dataset publish                       upload (refused if the repository has rows the local copy lacks)
+Every command takes --dir DIR (local copy, default $SMA_WORK/dataset); pull, get and publish take
+--repo OWNER/NAME (default $SMA_HF_REPO, else the project's public dataset).
 """
 from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 import sys
 from pathlib import Path
 
-from . import REPO_DIR, sma_work
+from . import slurm, sma_work
 from . import dataset as D
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="sma-dataset", description=__doc__,
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--dir", default=None, help="local copy of the dataset (default $SMA_WORK/dataset)")
+    repo = argparse.ArgumentParser(add_help=False)
+    repo.add_argument("--repo", default=os.environ.get("SMA_HF_REPO", D.DEFAULT_REPO),
+                      help=f"Hugging Face dataset OWNER/NAME (default $SMA_HF_REPO, else {D.DEFAULT_REPO})")
+    p = argparse.ArgumentParser(prog="sma dataset", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dir", default=None, help="dataset directory (default: $SMA_WORK/dataset)")
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("add-matrix", help="add your matrix (one CPU job: convert, analyze, package)")
-    s.add_argument("file")
+    sub.add_parser("pull", parents=[common, repo], help="download the tables, card and matrix info")
+    s = sub.add_parser("get", parents=[common, repo], help="download one matrix as a system directory")
+    s.add_argument("name")
+    s.add_argument("--out", default=None, help="system directory (default $SMA_WORK/data/NAME)")
+    s = sub.add_parser("add-matrix", parents=[common], help="add your matrix (convert, analyze, package)")
+    s.add_argument("file", help="MatrixMarket (.mtx) or PETSc binary")
     s.add_argument("--name", required=True, help="dataset name of the matrix (your choice, unique)")
     s.add_argument("--origin", required=True, help="where it comes from: application, case, discretization...")
     s.add_argument("--blocks", default="", help="unknown blocks in row order, e.g. 'u: rows 0-999; p: rows 1000-1499'")
     s.add_argument("--rhs", default="ones", help="ones | zeros | rhs file (default ones)")
-    s.add_argument("--here", action="store_true", help="run now in this process (inside the job)")
-    s = sub.add_parser("refresh-matrix", help="rewrite a matrix's info from its system's analysis.json")
+    s.add_argument("--mode", choices=["slurm", "local"], default="slurm",
+                   help="slurm: in a CPU job, waiting for it (default); local: here")
+    s = sub.add_parser("refresh-matrix", parents=[common], help="rewrite a matrix's info from its analysis.json")
     s.add_argument("name")
     s.add_argument("--system", default=None, help="system dir (default $SMA_WORK/data/NAME)")
-    s = sub.add_parser("add-campaign", help="add the configurations run by campaign(s)")
+    s = sub.add_parser("add-campaign", parents=[common], help="add the configurations run by campaign(s)")
     s.add_argument("campaigns", nargs="+")
-    sub.add_parser("build", help="regenerate best.jsonl, best/ and README.md")
-    s = sub.add_parser("publish", help="upload to Hugging Face")
-    s.add_argument("--repo", default=os.environ.get("SMA_HF_REPO"), help="OWNER/NAME (default $SMA_HF_REPO)")
-    for sp in sub.choices.values():
-        sp.add_argument("--dir", dest="subdir", default=None, help=argparse.SUPPRESS)
+    sub.add_parser("build", parents=[common], help="regenerate best.jsonl, best/ and README.md")
+    s = sub.add_parser("publish", parents=[common, repo], help="upload to Hugging Face")
+    s.add_argument("--new", action="store_true", help="the repository is new: skip the check against its tables")
     a = p.parse_args(argv)
-    ds = a.subdir or a.dir or str(sma_work() / "dataset")
+    ds = a.dir or str(sma_work() / "dataset")
 
-    if a.cmd == "add-matrix":
+    if a.cmd == "pull":
+        D.pull(ds, a.repo)
+    elif a.cmd == "get":
+        print("system:", D.get(a.name, ds, a.repo, a.out or str(sma_work() / "data" / a.name)))
+    elif a.cmd == "add-matrix":
         f = str(Path(a.file).resolve())
-        if a.here:
+        if a.mode == "local":
             print("matrix:", D.new_matrix(f, a.name, a.origin, a.blocks, a.rhs, ds))
             return 0
-        script = REPO_DIR / "machines" / os.environ.get("SMA_MACHINE", "jean-zay") / "dataset_add_matrix.slurm"
-        args = [f, "--name", a.name, "--origin", a.origin, "--rhs", a.rhs] + (["--blocks", a.blocks] if a.blocks else [])
-        out = subprocess.run(["sbatch", "--parsable", f"--job-name=sma-mtx-{a.name}", str(script), *args,
-                              "--dir", ds], cwd=REPO_DIR, capture_output=True, text=True)
-        if out.returncode:
-            raise SystemExit(out.stderr)
-        print(f"{a.name}: job {out.stdout.strip()} (log: $SMA_WORK/logs/sma-mtx-{a.name}-<job>.out)")
+        cmd = ["sma", "dataset", "add-matrix", f, "--name", a.name, "--origin", a.origin, "--rhs", a.rhs,
+               "--blocks", a.blocks, "--dir", ds, "--mode", "local"]
+        return slurm.run_and_wait("cpu", cmd, f"sma-matrix-{a.name}")
     elif a.cmd == "refresh-matrix":
-        system = a.system or str(sma_work() / "data" / a.name)
-        print("refreshed:", D.add_matrix(system, ds, a.name, refresh=True))
+        print("refreshed:", D.add_matrix(a.system or str(sma_work() / "data" / a.name), ds, a.name, refresh=True))
     elif a.cmd == "add-campaign":
         for c in a.campaigns:
             n, x = D.add_campaign(c, ds)
-            print(f"{c}: {n} runs added" + (f", {x} excluded (measured something else than their deck)" if x else ""))
+            print(f"{c}: {n} runs added" + (f", {x} excluded (excluded_runs.json)" if x else ""))
         D.build(ds)
     elif a.cmd == "build":
         for b in D.build(ds):
             print(f"{b['matrix']} | {b['gpu']} | k={b['k']} tol={b['tol']:g} | {b['time_per_solve_ms']} ms, "
                   f"{b['iterations']} its, {b['lib']} ({b['configs_tested']} configs)")
     elif a.cmd == "publish":
-        if not a.repo:
-            raise SystemExit("--repo OWNER/NAME (or SMA_HF_REPO) is required")
-        D.publish(ds, a.repo)
+        D.publish(ds, a.repo, a.new)
     return 0
 
 

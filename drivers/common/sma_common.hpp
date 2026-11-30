@@ -6,9 +6,10 @@
 //   stdin : one request file path per line ("QUIT" to exit)
 //   stdout: "DONE <result json path>" after each request
 // Request file: "key value" lines (value = rest of the line):
-//   id, out (result json path), tol (true relative residual target),
+//   id, out (result json path), tol (true relative residual target), timeout (seconds, for the dispatcher),
 //   warmup (untimed setup + solve first), setup_repeats S, solve_repeats N (see measure()),
-//   plus library-specific keys (config, solver, belos_xml, muelu_xml).
+//   split (file of 'split <name> <start> <end>' lines), plus library-specific keys (config, solver,
+//   prec_side, belos_xml, muelu_xml).
 #pragma once
 
 #include <cuda_runtime.h>
@@ -237,30 +238,6 @@ struct BlockStats {
   double op_complexity = NAN, grid_complexity = NAN;
   std::vector<double> level_rows, level_nnz;
 };
-
-// "key value" config lines grouped by first word (used by the hypre driver).
-struct ConfigLine {
-  std::string section, key, value;
-  std::string block;  // "block_param <block> <key> <value>" lines (hypre per-block parameters)
-};
-
-inline std::vector<ConfigLine> read_config_lines(const std::string& path) {
-  std::ifstream in(path);
-  if (!in) throw std::runtime_error("cannot open " + path);
-  std::vector<ConfigLine> out;
-  std::string line;
-  while (std::getline(in, line)) {
-    if (line.empty() || line[0] == '#') continue;
-    std::istringstream ss(line);
-    ConfigLine c;
-    ss >> c.section;
-    if (c.section == "solver") { ss >> c.value; out.push_back(c); continue; }
-    if (c.section == "block_param") ss >> c.block;
-    ss >> c.key >> c.value;
-    out.push_back(c);
-  }
-  return out;
-}
 
 inline std::string jstr(const std::string& s) {
   std::string o = "\"";

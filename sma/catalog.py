@@ -5,7 +5,7 @@ Built once per library build (`sma-tools catalog`, on a GPU node: the drivers in
            (drivers/hypre/gen_params.py): every setter, its C signature and the header's doc comment.
   muelu  : `sma_muelu --catalog`: MueLu::MasterList (all MueLu parameters + defaults),
            Ifpack2::getValidParameters (smoothers), getValidParameters() of every Belos solver,
-           Amesos2 coarse solvers available in this build.
+           Amesos2 coarse solvers available in this build, Teko block preconditioners and inverse types.
   petsc  : `sma_petsc --catalog`: PETSc's own -help text for every registered KSP type, every PC
            type, and GAMG with level smoothers, on a small matrix; parsed here.
 Trilinos parts are then enriched from the sources of the built version (sma/srcscan.py): allowed values
@@ -137,6 +137,9 @@ def _muelu(raw: Path) -> dict:
          "muelu": master,
          "ifpack2": _xml_list(ET.parse(raw / "ifpack2.xml").getroot()),
          "belos": belos, "amesos2_available": amesos2}
+    if (raw / "teko.txt").exists():  # "type <name>" / "inverse <name>" lines
+        lines = [l.split(" ", 1) for l in (raw / "teko.txt").read_text().splitlines() if " " in l]
+        d["teko"] = {"types": [n for k, n in lines if k == "type"], "inverses": [n for k, n in lines if k == "inverse"]}
     _enrich_trilinos(d)
     return d
 
@@ -176,24 +179,22 @@ def _enrich_trilinos(d: dict) -> None:
                     vals.setdefault(v, "")
                 origin.append("values compared to in the sources (" + ", ".join(sorted(set(found[key].values()))[:4])
                               + (", ..." if len(set(found[key].values())) > 4 else "") + ")")
-            if part == "muelu" and key == "coarse: type":
-                avail = [k for k, ok in d["amesos2_available"].items() if ok]
-                vals.update({k: "Amesos2 direct solver available in this build" for k in avail})
+            if part == "muelu" and key == "coarse: type":  # Amesos2 direct solvers of this build, first
+                avail = {k: "Amesos2 direct solver available in this build"
+                         for k, ok in d["amesos2_available"].items() if ok}
+                vals = {**avail, **vals}
                 origin.append("Amesos2 solvers of this build; any smoother type is also accepted")
-            if part == "muelu" and key == "coarse: type":  # direct solvers first
-                vals = {**{k: v for k, v in vals.items() if v.startswith("Amesos2")}, **vals}
             # one spelling per value: the code often accepts case / space / underscore variants
+            norm = lambda v: re.sub(r"[\s_]", "", v.upper())
             seen, uniq = set(), {}
             for v, desc in vals.items():
-                n = re.sub(r"[\s_]", "", v.upper())
-                if n not in seen:
-                    seen.add(n)
+                if norm(v) not in seen:
+                    seen.add(norm(v))
                     uniq[v] = desc
             vals = uniq
             if vals:
                 dflt = (e.get("default") or "").strip('"')
-                norm = lambda v: re.sub(r"[\s_]", "", v.upper())
-                if dflt and norm(dflt) not in {norm(v) for v in vals}:
+                if dflt and norm(dflt) not in seen:
                     vals = {dflt: "default", **vals}
                 e["values"] = vals
                 e["values_from"] = "; ".join(origin)
@@ -231,8 +232,7 @@ def _petsc(raw: Path) -> dict:
     section = ""
     for line in (raw / "petsc_help.txt").read_text(errors="replace").splitlines():
         if line.startswith("### SCENARIO "):
-            _, _, pre, rest = line.split(" ", 3)
-            scen = rest
+            scen = line.split(" ", 3)[3]
             scenarios.append(scen)
             continue
         if line.startswith("### ERROR "):
@@ -242,8 +242,7 @@ def _petsc(raw: Path) -> dict:
         if not m:
             t = line.strip()
             if t.endswith("-------------") or t.endswith("options:") or t.endswith("Options"):
-                section = re.sub(r"\s*-+$", "", t).replace(m.group(1) if m else "", "")
-                section = re.sub(r"\(s\d+_\S*\)", "", section).strip()
+                section = re.sub(r"\(s\d+_\S*\)", "", re.sub(r"\s*-+$", "", t)).strip()
             continue
         name = _norm(m.group(2).rstrip(":"))
         val, desc = m.group(3), m.group(4).strip()
@@ -328,7 +327,7 @@ def show(lib: str, grep: str | None = None, section: str | None = None, full: bo
          all_: bool = False) -> str:
     p = params_dir() / f"{lib}.json"
     if not p.exists():
-        raise SystemExit(f"no catalogue for {lib}: run `sma-tools catalog` after building (GPU node)")
+        raise SystemExit(f"no catalogue for {lib}: run `sma-tools build` (it builds the catalogues)")
     d = json.loads(p.read_text())
     rx = re.compile(grep, re.I) if grep else None
     keep = lambda e: rx is None or rx.search(e["name"]) or rx.search(e.get("doc") or "") or \
@@ -345,7 +344,7 @@ def show(lib: str, grep: str | None = None, section: str | None = None, full: bo
                 out.append(f"[{e['solver']}] {e['name']}  ({e['kind']})  {e['signature']}")
                 if e["doc"]:
                     out.append("    " + _short(e["doc"], full).replace("\n", "\n    "))
-        out.append(f"excluded: " + ", ".join(f"{e['solver']}:{e['name']} ({e['reason']})" for e in d["excluded"]))
+        out.append("excluded: " + ", ".join(f"{e['solver']}:{e['name']} ({e['reason']})" for e in d["excluded"]))
     elif lib == "muelu":
         parts = {"muelu": d["muelu"], "ifpack2": d["ifpack2"]}
         parts.update({f"belos:{k}": v for k, v in d["belos"].items() if isinstance(v, list)})
@@ -365,11 +364,17 @@ def show(lib: str, grep: str | None = None, section: str | None = None, full: bo
                 if rx is None or rx.search(k):
                     out.append(f"[{part}:source-only] \"{k}\"  {e['type']}"
                                + (f"  default={e['default']}" if e["default"] else "")
-                               + f"\n    read by the code but not in the library's list of valid parameters: "
+                               + "\n    read by the code but not in the library's list of valid parameters: "
                                + ", ".join(e["where"]))
         if section in (None, "amesos2"):
             out.append("amesos2 coarse solvers available: "
                        + ", ".join(k for k, v in d["amesos2_available"].items() if v))
+        teko = d.get("teko")
+        if teko and section in (None, "teko") and (rx is None or any(rx.search(x) for x in teko["types"] + teko["inverses"])):
+            out.append("[teko] block preconditioners (\"Type\" of an \"Inverse Factory Library\" entry, with split:): "
+                       + ", ".join(teko["types"]))
+            out.append("[teko] inverse types available (\"Type\" of an entry, or an \"Inverse Type\" value): "
+                       + ", ".join(teko["inverses"]))
     else:
         out.append("GPU rules for values (pc_type, ksp_type, mat_type ...): sma-tools params petsc --gpu")
         hidden = 0

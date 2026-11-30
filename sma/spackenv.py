@@ -1,4 +1,4 @@
-"""Render spack/spack.yaml.in into $SMA_WORK/env/spack.yaml for this machine."""
+"""Render spack/spack.yaml.in into $SMA_WORK/env/spack.yaml for this machine (sma-tools build does it)."""
 import os
 import subprocess
 from pathlib import Path
@@ -12,13 +12,11 @@ def detect_cuda_arch() -> str:
     return out[0].replace(".", "")
 
 
-def render(machine: str, cuda_arch: str | None, build_jobs: int, force: bool) -> Path:
+def render(machine: str, cuda_arch: str | None, build_jobs: int) -> Path:
+    """CUDA architecture: cuda_arch, else $SMA_CUDA_ARCH (machine env.sh), else detected on this node."""
     work = sma_work()
     env_dir = work / "env"
-    target = env_dir / "spack.yaml"
-    if target.exists() and not force:
-        raise SystemExit(f"{target} exists (it may hold logged tweaks); use --force to overwrite")
-    arch = cuda_arch or detect_cuda_arch()
+    arch = cuda_arch or os.environ.get("SMA_CUDA_ARCH") or detect_cuda_arch()
     stage = os.environ.get("SMA_STAGE_DIR", str(work / "stage"))
     # Machine externals: spack does not expand env variables in external paths, so the
     # prefixes of the loaded modules (SMA_*_PREFIX, set by machines/<m>/env.sh) are written in.
@@ -43,10 +41,7 @@ def render(machine: str, cuda_arch: str | None, build_jobs: int, force: bool) ->
     text = (REPO_DIR / "spack" / "spack.yaml.in").read_text()
     for k, v in subs.items():
         text = text.replace(k, v)
-    env_dir.mkdir(parents=True, exist_ok=True)
+    target = env_dir / "spack.yaml"
     target.write_text(text)
-    log = env_dir / "build_log.md"
-    if not log.exists():
-        log.write_text("# Build log\n\nEvery change to spack.yaml (or recipes) with its reason.\n\n"
-                       f"- rendered from spack/spack.yaml.in, machine={machine}, cuda_arch={arch}\n")
+    print(f"spack environment: {target} (machine {machine}, cuda_arch {arch})")
     return target

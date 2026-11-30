@@ -1,6 +1,6 @@
-# Template rendered by `sma-tools spack-env` into $SMA_WORK/env/spack.yaml.
-# The CUDA arch comes from the GPU of the benchmark machine (or --cuda-arch).
-# Agents may edit the rendered copy; every change must be logged in build_log.md.
+# Template rendered by `sma-tools build` (step concretize) into $SMA_WORK/env/spack.yaml.
+# The CUDA arch comes from $SMA_CUDA_ARCH (machine env.sh) or the GPU of the node.
+# Changes go here (or in the overlay repo spack/repo), never in the rendered copy: it is rewritten.
 spack:
   include:
   - @MACHINE_PACKAGES@

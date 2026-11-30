@@ -3,71 +3,45 @@
   <campaign>/campaign.json   parameters (fixed at init)
   <campaign>/journal.jsonl   one line per benchmarked configuration (the ONLY record of attempts)
   <campaign>/reasoning.md    free-form reasoning kept by the agent
-  <campaign>/runs/<id>/      deck.yaml + native inputs + result.json
+  <campaign>/runs/<id>/      deck.yaml + native inputs + result.json + lib.log
   <campaign>/queue/          worker queue (see sma/worker/dispatcher.py)
+  <campaign>/note.md         the user's note to the agent (sma campaign --note)
+  <campaign>/decks/, work/   the agent's files (writable by `sma-tools shell`)
 """
 from __future__ import annotations
 
 import fcntl
 import json
 import os
+import shutil
 import time
 import uuid
 from pathlib import Path
 
-import yaml
-
 from . import deck as deckmod
 
-KRYLOV_FAMILIES = {
-    # family -> per-lib solver names (lower-case match)
-    "cg": {"hypre": {"pcg"}, "muelu": {"cg", "pseudoblock cg", "block cg", "pseudoblock stochastic cg"},
-           "petsc": {"cg", "pipecg", "pipecgrr", "groppcg", "nash", "stcg", "gltr"}},
-    "gmres": {"hypre": {"gmres", "fgmres", "lgmres", "cogmres"},
-              "muelu": {"gmres", "pseudoblock gmres", "block gmres", "flexible gmres", "gcrodr"},
-              "petsc": {"gmres", "fgmres", "lgmres", "dgmres", "pgmres", "pipefgmres", "gcr"}},
-    "bicgstab": {"hypre": {"bicgstab"}, "muelu": {"bicgstab"}, "petsc": {"bcgs", "ibcgs", "fbcgs", "bcgsl"}},
-}
+
+def add_campaign_args(p) -> None:
+    """The campaign parameters (fixed at creation), shared by `sma campaign` and `sma-tools campaign-init`."""
+    p.add_argument("--system", help="system directory (A.csr, b.vec, analysis.json); required for a new campaign")
+    p.add_argument("--budget", type=int, default=100, help="max number of configurations (default 100)")
+    p.add_argument("--tol", type=float, default=1e-8, help="target TRUE relative residual (default 1e-8)")
+    p.add_argument("--solves-per-setup", type=int, default=0,
+                   help="k: cost = (t_setup + k t_solve) / k; 0 = solve time only (default)")
+    p.add_argument("--libs", default=",".join(deckmod.LIBS), help="allowed libraries (default: all)")
+    p.add_argument("--krylov", default=",".join(deckmod.KRYLOV_FAMILIES),
+                   help="allowed Krylov families: cg (symmetric methods), gmres, bicgstab (default: all)")
+    p.add_argument("--amg", default=",".join(deckmod.AMG_FAMILIES),
+                   help="allowed AMG families: classical (C/F splitting), aggregation (default: both)")
+    p.add_argument("--mem-limit-gb", type=float, default=None, help="GPU memory limit (default: GPU capacity)")
+    p.add_argument("--setup-repeats", type=int, default=None,
+                   help="timed setups per configuration (default: 1 if k = 0, else 5)")
+    p.add_argument("--solve-repeats", type=int, default=10, help="timed solves on the last setup (default 10)")
+    p.add_argument("--warmup", type=int, default=1, help="untimed setup + solve before timing (default 1)")
 
 
-def amg_family(d: dict) -> str:
-    """'classical' (C/F selection) or 'aggregation'. Block decks (split:): the family of the blocks' AMG
-    ('classical' if any block uses classical AMG)."""
-    if d["lib"] == "hypre":
-        return "classical"
-    if d["lib"] == "muelu":
-        return "aggregation"
-    import re
-    pp = d["precond_params"]
-    for k, v in pp.items():  # PETSc: whole-matrix or per-split (fieldsplit_<name>_) preconditioners
-        base = re.sub(r"^(?:fieldsplit_[A-Za-z0-9]+_)*", "", k)
-        if (base == "pc_type" and str(v).lower() == "hypre") or \
-                (base == "pc_gamg_type" and str(v).lower() == "classical"):
-            return "classical"
-    return "aggregation"
-
-
-def structure(d: dict) -> str:
-    """'block' (the deck splits the matrix into contiguous row blocks, `split:`) or 'monolithic'."""
-    return "block" if d.get("split") else "monolithic"
-
-
-def krylov_family(d: dict) -> str | None:
-    s = d["solver"].lower()
-    if d["lib"] == "muelu":
-        # Belos names are case-insensitive and Tpetra registers extra variants (e.g. pipelined /
-        # single-reduce CG) at run time: classify by family, Belos rejects unknown names itself.
-        if "bicgstab" in s:
-            return "bicgstab"
-        if "gmres" in s or "gcrodr" in s:
-            return "gmres"
-        if "cg" in s and "minres" not in s:
-            return "cg"
-        return None
-    for fam, per_lib in KRYLOV_FAMILIES.items():
-        if s in per_lib[d["lib"]]:
-            return fam
-    return None
+CAMPAIGN_ARGS = ("system", "budget", "tol", "solves_per_setup", "libs", "krylov", "amg", "mem_limit_gb",
+                 "setup_repeats", "solve_repeats", "warmup")
 
 
 class Campaign:
@@ -77,18 +51,28 @@ class Campaign:
 
     # ------------------------------------------------------------ creation
     @staticmethod
-    def init(path: str | Path, system: str, budget: int, tol: float, solves_per_setup: int,
-             libs: list[str], krylov: list[str], amg: list[str], mem_limit_gb: float | None,
-             setup_repeats: int | None, solve_repeats: int, warmup: int) -> "Campaign":
+    def init(path: str | Path, a) -> "Campaign":
+        """New campaign from the parsed add_campaign_args options."""
         d = Path(path).resolve()
         if (d / "campaign.json").exists():
             raise SystemExit(f"{d} already holds a campaign")
+        if not a.system:
+            raise SystemExit("a new campaign needs --system")
+        sysdir = Path(a.system).resolve()
+        if not (sysdir / "A.csr").exists():
+            raise SystemExit(f"{sysdir} is not a system directory (sma-tools prepare MATRIX --out DIR)")
+        if not (sysdir / "analysis.json").exists():
+            raise SystemExit(f"{sysdir}/analysis.json missing (sma-tools prepare analyses the matrix)")
+        libs, krylov, amg = a.libs.split(","), a.krylov.split(","), a.amg.split(",")
+        for name, got, ok in (("--libs", libs, deckmod.LIBS), ("--krylov", krylov, deckmod.KRYLOV_FAMILIES),
+                              ("--amg", amg, deckmod.AMG_FAMILIES)):
+            if set(got) - set(ok):
+                raise SystemExit(f"{name}: unknown {sorted(set(got) - set(ok))} (choose from {', '.join(ok)})")
+        budget, tol, solves_per_setup, mem_limit_gb = a.budget, a.tol, a.solves_per_setup, a.mem_limit_gb
+        setup_repeats, solve_repeats, warmup = a.setup_repeats, a.solve_repeats, a.warmup
         d.mkdir(parents=True, exist_ok=True)
         (d / "runs").mkdir(exist_ok=True)
         (d / "queue").mkdir(exist_ok=True)
-        sysdir = Path(system).resolve()
-        if not (sysdir / "A.csr").exists():
-            raise SystemExit(f"{sysdir} is not a converted system (run sma-tools convert)")
         params = {
             "system": str(sysdir), "budget": budget, "tol": tol, "solves_per_setup": solves_per_setup,
             "libs": libs, "krylov": krylov, "amg": amg,
@@ -138,13 +122,13 @@ class Campaign:
         p = self.params
         if d["lib"] not in p["libs"]:
             raise deckmod.DeckError(f"lib {d['lib']} not allowed in this campaign (allowed: {p['libs']})")
-        fam = krylov_family(d)
+        fam = deckmod.krylov_family(d)
         if fam is None:
-            raise deckmod.DeckError(f"solver {d['solver']!r} is not a known {d['lib']} Krylov method "
-                                    f"(families: {sorted(KRYLOV_FAMILIES)})")
+            raise deckmod.DeckError(f"solver {d['solver']!r} is not in a {d['lib']} Krylov family "
+                                    "(docs/decks.md lists them)")
         if fam not in p["krylov"]:
             raise deckmod.DeckError(f"Krylov family {fam} not allowed (allowed: {p['krylov']})")
-        af = amg_family(d)
+        af = deckmod.amg_family(d)
         if af not in p["amg"]:
             raise deckmod.DeckError(f"AMG family {af} not allowed (allowed: {p['amg']})")
         from .gpu import refused
@@ -164,7 +148,7 @@ class Campaign:
 
     def _submit_and_wait(self, deck_path: str, why: str, timeout: float, poll: float) -> dict:
         if not why or len(why.strip()) < 10:
-            raise SystemExit("--why is required: state the hypothesis this configuration tests")
+            raise SystemExit("--why is too short: state the hypothesis this configuration tests (one sentence)")
         d = deckmod.load(deck_path, self.nrows())
         self.check_deck(d)
         if self.remaining() <= 0:
@@ -172,11 +156,14 @@ class Campaign:
         rid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
         rdir = self.dir / "runs" / rid
         rdir.mkdir(parents=True)
+        try:
+            fields = deckmod.translate(d, self.params["tol"], rdir)
+        except deckmod.DeckError:
+            shutil.rmtree(rdir)
+            raise
         (rdir / "deck.yaml").write_text(Path(deck_path).read_text())
-        fields = deckmod.translate(d, self.params["tol"], rdir)
         q = self.dir / "queue"
-        for sub in ("requests", "results"):
-            (q / sub).mkdir(parents=True, exist_ok=True)
+        (q / "requests").mkdir(parents=True, exist_ok=True)
         result_path = rdir / "result.json"
         lines = {"id": rid, "out": str(result_path), "tol": self.params["tol"],
                  "setup_repeats": self.params["setup_repeats"], "solve_repeats": self.params["solve_repeats"],

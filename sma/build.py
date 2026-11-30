@@ -1,10 +1,13 @@
 """sma-tools build: libraries (spack, cache reuse) + the three drivers + parameter catalogues.
 
-Cluster (mode slurm, machines/<machine>/):
-  1. concretize.slurm  on a node with internet: render the env, concretize, fetch missing sources
-  2. build_libs_gpu.slurm  on a GPU node (after 1 succeeded): spack install, drivers, catalogues
-  The command waits for both jobs and reports the outcome; job logs are in $SMA_WORK/logs.
-Local (mode local, a machine with a GPU and internet): the same steps in this process.
+Two steps, each runnable on its own with --step:
+  concretize  render the spack environment for this machine, concretize, fetch the sources of what is
+              not installed (needs internet; GPU nodes are often offline)
+  install     spack install, build the drivers, build the catalogues (needs a GPU: configure tests
+              of CUDA libraries run GPU code)
+Mode slurm: concretize in a CPU job, install in a GPU job after it (machines/<machine>/{cpu,gpu}.slurm);
+the command waits for both and reports. Mode local (a machine with a GPU and internet): both steps here.
+--drivers rebuilds only the drivers (CPU job in mode slurm).
 
 spack reuses what is installed: a build with nothing to change is quick. --rebuild (uninstall the
 GPU stack first, ~1 h) needs SMA_ALLOW_REBUILD=1 in the environment: the agent cannot trigger it.
@@ -13,13 +16,13 @@ Every build is appended to $SMA_WORK/env/build_log.md.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import time
-from pathlib import Path
 
-from . import REPO_DIR, sma_work
+from . import REPO_DIR, slurm, sma_work
 
-TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "PREEMPTED"}
+STACK = "kokkos kokkos-kernels umpire camp hypre petsc trilinos"
 
 
 def _log(entry: str) -> None:
@@ -29,81 +32,63 @@ def _log(entry: str) -> None:
         f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M')} sma-tools build\n{entry}\n")
 
 
-def _sbatch(script: Path, *args: str, dependency: str | None = None) -> str:
-    cmd = ["sbatch", "--parsable"] + ([f"--dependency=afterok:{dependency}"] if dependency else []) + \
-          [str(script), *args]
-    out = subprocess.run(cmd, cwd=REPO_DIR, check=True, capture_output=True, text=True).stdout
-    return out.strip().split(";")[0]
+def _run(cmd: str) -> int:
+    print("+", cmd, flush=True)
+    return subprocess.run(["bash", "-c", cmd], cwd=REPO_DIR).returncode
 
 
-def _state(job: str) -> str:
-    out = subprocess.run(["sacct", "-j", job, "-X", "-n", "--format=State"], capture_output=True, text=True).stdout
-    s = out.split()
-    return s[0].rstrip("+") if s else "PENDING"
+def step(name: str, rebuild: bool) -> int:
+    """One build step, in this process."""
+    env = f"spack env activate {sma_work() / 'env'} &&"
+    if name == "concretize":
+        from .spackenv import render
+        render(os.environ["SMA_MACHINE"], None, os.cpu_count() or 8)
+        rc = _run(f"{env} spack concretize -f")
+        if rc:
+            return rc
+        out = subprocess.run(["bash", "-c", f"{env} spack fetch -m"], cwd=REPO_DIR, capture_output=True, text=True)
+        print(out.stdout[-3000:], out.stderr[-3000:], flush=True)
+        # spack fails when there is nothing to fetch (everything installed): a success here
+        return 0 if out.returncode == 0 or "no uninstalled specs" in out.stdout + out.stderr else out.returncode
+    if name == "install":
+        rc = _run(f"{env} spack uninstall -y -a --dependents {STACK}") if rebuild else 0
+        rc = rc or _run(f"{env} spack install --fail-fast") or _run("drivers/build.sh")
+        return rc or _run("sma-tools catalog")
+    if name == "drivers":
+        return _run("drivers/build.sh")
+    raise SystemExit(f"unknown step {name}")
 
 
-def _wait(jobs: list[str], poll: float = 30.0) -> dict[str, str]:
-    states = {}
-    while True:
-        states = {j: _state(j) for j in jobs}
-        # a dependent job whose dependency failed stays PENDING (DependencyNeverSatisfied): stop then
-        if any(states[j] in TERMINAL and states[j] != "COMPLETED" for j in jobs) or \
-                all(s in TERMINAL for s in states.values()):
-            break
-        time.sleep(poll)
-    for j, s in states.items():
-        if s not in TERMINAL:
-            subprocess.run(["scancel", j])
-            states[j] = "CANCELLED (dependency failed)"
-    return states
-
-
-def _tail(path: Path, n: int = 25) -> str:
-    try:
-        return "\n".join(path.read_text(errors="replace").splitlines()[-n:])
-    except OSError:
-        return f"(no log {path})"
-
-
-def build_slurm(machine: str, rebuild: bool) -> int:
-    mdir = REPO_DIR / "machines" / machine
-    logs = sma_work() / "logs"
-    j1 = _sbatch(mdir / "concretize.slurm")
-    j2 = _sbatch(mdir / "build_libs_gpu.slurm", *(["--rebuild"] if rebuild else []), dependency=j1)
-    print(f"submitted: concretize+fetch job {j1}, GPU build job {j2} (waiting; logs in {logs})", flush=True)
-    states = _wait([j1, j2])
+def build(mode: str, rebuild: bool, only: str | None = None, drivers: bool = False) -> int:
+    if rebuild and os.environ.get("SMA_ALLOW_REBUILD") != "1":
+        raise SystemExit("--rebuild uninstalls the GPU stack (~1 h): set SMA_ALLOW_REBUILD=1 to confirm")
+    if not shutil.which("spack"):
+        raise SystemExit("spack not found: install it once (README, 'Install') and source machines/<machine>/env.sh")
+    rb = ["--rebuild"] if rebuild else []
+    if only:  # inside a job, or by hand
+        return step(only, rebuild)
+    if mode == "local":
+        steps = ["drivers"] if drivers else ["concretize", "install"]
+        rc = 0
+        for s in steps:
+            rc = rc or step(s, rebuild)
+        _log(("OK" if rc == 0 else "FAILED") + f" (local: {', '.join(steps)})")
+        return rc
+    if drivers:
+        rc = slurm.run_and_wait("cpu", ["sma-tools", "build", "--step", "drivers"], "sma-drivers")
+        _log(("OK" if rc == 0 else "FAILED") + " (drivers)")
+        return rc
+    j1 = slurm.sbatch("cpu", ["sma-tools", "build", "--step", "concretize"], "sma-concretize")
+    j2 = slurm.sbatch("gpu", ["sma-tools", "build", "--step", "install", *rb], "sma-build",
+                      [f"--dependency=afterok:{j1}", "--time=02:00:00"])
+    print(f"submitted: concretize + fetch job {j1}, GPU build job {j2} (waiting; logs in {slurm.log_dir()})",
+          flush=True)
+    states = slurm.wait([j1, j2])
     ok = all(s == "COMPLETED" for s in states.values())
-    l1 = next(logs.glob(f"*-{j1}.out"), logs / f"?-{j1}.out")
-    l2 = next(logs.glob(f"*-{j2}.out"), logs / f"?-{j2}.out")
-    gpu_tail = _tail(l2)  # the GPU job exits non-zero if install, drivers or catalogues fail
     report = (f"jobs: {j1} {states[j1]}, {j2} {states[j2]} (rebuild={rebuild})\n"
-              f"concretize log: {l1}\nGPU build log: {l2}\n--- tail of GPU build log ---\n{gpu_tail}")
+              f"concretize log: {slurm.log_of(j1)}\nGPU build log: {slurm.log_of(j2)}\n"
+              f"--- end of the {'GPU build' if states[j1] == 'COMPLETED' else 'concretize'} log ---\n"
+              + slurm.tail(slurm.log_of(j2 if states[j1] == "COMPLETED" else j1)))
     print(report)
     _log(("OK" if ok else "FAILED") + "\n```\n" + report + "\n```")
     return 0 if ok else 1
-
-
-def build_local(machine: str, rebuild: bool) -> int:
-    from .spackenv import render
-    steps = []
-
-    def run(cmd: str) -> int:
-        print("+", cmd, flush=True)
-        rc = subprocess.run(["bash", "-c", cmd], cwd=REPO_DIR).returncode
-        steps.append(f"{cmd} -> rc={rc}")
-        return rc
-
-    render(machine, None, os.cpu_count() or 8, True)
-    env = f"spack env activate {sma_work() / 'env'} &&"
-    rc = run(f"{env} spack concretize -f") or run(f"{env} spack fetch -m")
-    if rc == 0 and rebuild:
-        rc = run(f"{env} spack uninstall -y -a --dependents kokkos kokkos-kernels umpire camp hypre petsc trilinos")
-    rc = rc or run(f"{env} spack install --fail-fast") or run("drivers/build.sh") or run("sma-tools catalog")
-    _log(("OK" if rc == 0 else "FAILED") + "\n```\n" + "\n".join(steps) + "\n```")
-    return rc
-
-
-def build(mode: str, machine: str, rebuild: bool) -> int:
-    if rebuild and os.environ.get("SMA_ALLOW_REBUILD") != "1":
-        raise SystemExit("--rebuild uninstalls the GPU stack (~1 h): set SMA_ALLOW_REBUILD=1 to confirm")
-    return build_slurm(machine, rebuild) if mode == "slurm" else build_local(machine, rebuild)

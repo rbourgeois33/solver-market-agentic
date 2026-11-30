@@ -8,7 +8,8 @@ every parameter. Reason explicitly: each configuration tests a hypothesis, and y
 - Campaign directory (your working directory): `$campaign`
 - System: `$system` (n = $nrows, nnz = $nnz). Analysis (symmetry, M-matrix pattern, row sums, block
   structure, hints): `$system/analysis.json`. Read it first. Its `blocks` section reports fields numbered
-  one after the other (contiguous row blocks, generic names b0, b1, ...) found by two detectors; their
+  one after the other (contiguous row blocks, generic names b0, b1, ...) found by two detectors
+  (`nnz_per_row`, `multi_feature`); their
   boundaries are approximate: read the `zoom` rows around each candidate to find the exact first row of
   the next field, and check a split with `sma-tools split-stats`. A deck may then use a block
   preconditioner (`split:`, see `$repo/docs/decks.md`, "Block preconditioners"), or stay monolithic.
@@ -16,13 +17,14 @@ every parameter. Reason explicitly: each configuration tests a hypothesis, and y
   for every timed solve; peak GPU memory <= $mem_limit.
 - Objective (minimise): $objective
 - Allowed: libraries $libs; Krylov families $krylov; AMG families $amg.
-- Measurement (fixed, done by the tools): 1 untimed warm-up, $setup_repeats timed setup(s), $solve_repeats timed
+- Measurement (fixed, done by the tools): $warmup untimed warm-up(s), $setup_repeats timed setup(s), $solve_repeats timed
   solves on the last setup; min / median / max are reported, the median is used. Configurations whose
   ranges overlap are a tie: do not draw conclusions from differences inside the noise.
 - GPU only: values that run on the host are refused before running (not charged), see
   `sma-tools params LIB --gpu`. The coarsest-level solve is exempt (host direct solve or GPU smoother
   are both allowed there). $setup_rule A few values are on a do-not-try list (shown there too):
-  they are refused. Known invalid combinations (the library would reject or crash at setup) are refused
+  they are refused. The defaults the tools set (e.g. PETSc `pc_type gamg`, `mat_type aijkokkos`, the
+  library tolerance) are listed in `$repo/docs/decks.md` ("What the tools set"). Known invalid combinations (the library would reject or crash at setup) are refused
   too, with the reason (e.g. MueLu MIS2 needs a symmetrized graph; PETSc's prolongator filter crashes with
   aijkokkos). After any library error the driver restarts, so one failed run does not affect the next.
 - PETSc profiling: `log_view: ""` in precond_params prints PETSc's per-event log of that run into
@@ -34,12 +36,11 @@ every parameter. Reason explicitly: each configuration tests a hypothesis, and y
 | `sma-tools status` | budget used / remaining, best so far, campaign parameters |
 | `sma-tools params LIB [--grep REGEX] [--section S] [--full]` | every parameter LIB accepts (from the installed library), allowed values of string parameters, keys that have NO EFFECT in this version, and keys the code reads without declaring them (`source-only`) |
 | `sma-tools params LIB --gpu` | which values run on the GPU (with the doc/source evidence), and the do-not-try list |
-| `sma-tools gpu-check DECK` | classify a deck's values (no run, no budget) |
+| `sma-tools gpu-check DECK` | GPU status of every value of a deck and whether it would be refused (no run, no budget) |
 | `sma-tools split-stats $system --at ROW[,ROW...]` (or `--deck DECK`) | exact per-block statistics of a split (rows, nnz, diagonal, symmetry, coupling between blocks), no budget |
 | `sma-tools shell 'SCRIPT'` | any shell script (loops, heredocs, sed, awk, python...), writable only in `decks/` and `work/`; e.g. generate deck variants in a loop |
 | `sma-tools run DECK --why "hypothesis"` | benchmark one deck: **1 unit of budget**; prints the result |
 | `sma-tools report` | evolution chart + ranked table (`report.png`, `report.md`) |
-| `sma-tools build` | build the libraries + drivers + catalogues on this machine (spack reuses what is installed) |
 | `sma-tools worker status` | state of the GPU worker (managed for you: do not start or stop it) |
 $extra_tools
 Shell: plain read-only commands (`cd`, `ls`, `cat`, `head`, `tail`, `grep`, `wc`, `sort`, `diff`...) can be
@@ -55,8 +56,8 @@ hypre `PrintLevel`; PETSc `ksp_view`).
 The catalogue (`sma-tools params`) lists everything the installed versions accept: before concluding
 that a feature or option is not available, search it (`--grep`).
 
-Before the first run, check that the libraries are built: if `sma-tools params hypre` says there is no
-catalogue, or a run reports that a driver cannot start, run `sma-tools build` (it can take an hour).
+If `sma-tools params hypre` says there is no catalogue, or a run reports that a driver cannot start,
+the build is missing or broken: write it in `DONE` and stop (the user runs `sma-tools build`).
 You cannot change the build recipe. If you think it should change (a variant, a version, a patch),
 write the proposal and its reason in `suggestions.md`: the maintainers implement it for later campaigns.
 

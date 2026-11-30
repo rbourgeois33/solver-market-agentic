@@ -1,6 +1,6 @@
 // hypre BoomerAMG + hypre Krylov bench server (GPU, device memory, 1 MPI rank in v1).
 // Config lines (written by sma/deck.py):
-//   solver <pcg|gmres|fgmres|bicgstab>
+//   solver <pcg|gmres|fgmres|lgmres|cogmres|bicgstab>
 //   solver_param  <Name> <value>   -> HYPRE_ParCSR<Solver>Set<Name>
 //   precond_param <Name> <value>   -> HYPRE_BoomerAMGSet<Name>   ("Name:k" for (value, k) setters)
 //   backend_param <Name> <value>   -> HYPRE_Set<Name> (global, e.g. SpGemmUseVendor)
@@ -20,6 +20,31 @@
 using namespace sma;
 
 namespace {
+
+// Config lines: "section key value" (block_param: "block_param <block> key value"; solver: "solver <name>").
+struct ConfigLine {
+  std::string section, key, value;
+  std::string block;  // "block_param <block> <key> <value>" lines (hypre per-block parameters)
+};
+
+inline std::vector<ConfigLine> read_config_lines(const std::string& path) {
+  std::ifstream in(path);
+  if (!in) throw std::runtime_error("cannot open " + path);
+  std::vector<ConfigLine> out;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream ss(line);
+    ConfigLine c;
+    ss >> c.section;
+    if (c.section == "solver") { ss >> c.value; out.push_back(c); continue; }
+    if (c.section == "block_param") ss >> c.block;
+    ss >> c.key >> c.value;
+    out.push_back(c);
+  }
+  return out;
+}
+
 
 void check(HYPRE_Int ierr, const char* what) {
   if (ierr) {
@@ -314,19 +339,11 @@ struct HypreDriver {
 
   void zero_x() { HYPRE_ParVectorSetConstantValues(x, 0.0); }
 
-  std::vector<double> x_host() {
+  std::vector<double> x_host() {  // the device data of x, copied to the host (after the solve completes)
     std::vector<double> hx(n);
-    std::vector<HYPRE_Int> idx(n);
-    for (HYPRE_Int i = 0; i < n; ++i) idx[i] = i;
-    // GetValues with host index/value arrays copies device data back.
-    HYPRE_Int* d_idx;
-    HYPRE_Real* d_val;
-    cudaMalloc(&d_idx, n * sizeof(HYPRE_Int));
-    cudaMalloc(&d_val, n * sizeof(HYPRE_Real));
-    cudaMemcpy(d_idx, idx.data(), n * sizeof(HYPRE_Int), cudaMemcpyHostToDevice);
-    HYPRE_IJVectorGetValues(ijx, n, d_idx, d_val);
-    cudaMemcpy(hx.data(), d_val, n * sizeof(HYPRE_Real), cudaMemcpyDeviceToHost);
-    cudaFree(d_idx); cudaFree(d_val);
+    cudaDeviceSynchronize();
+    cudaMemcpy(hx.data(), hypre_VectorData(hypre_ParVectorLocalVector((hypre_ParVector*)x)), n * sizeof(HYPRE_Real),
+               cudaMemcpyDeviceToHost);
     return hx;
   }
 

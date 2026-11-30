@@ -25,9 +25,8 @@ def _stats(x: np.ndarray) -> dict:
 
 def symmetry(A: sp.csr_matrix) -> dict:
     At = A.T.tocsr()
-    P = A.copy(); P.data[:] = 1.0
-    Pt = At.copy(); Pt.data[:] = 1.0
-    pattern_diff = (P - Pt)
+    P = sp.csr_matrix((np.ones(A.nnz, np.int8), A.indices, A.indptr), shape=A.shape)  # the pattern (stored zeros too)
+    pattern_diff = P - P.T.tocsr()
     pattern_diff.eliminate_zeros()
     D = (A - At)
     nA = spla.norm(A)
@@ -71,11 +70,16 @@ def offdiag_signs(A: sp.csr_matrix) -> dict:
             "offdiag_zero_stored": int((v == 0).sum())}
 
 
-def row_sums(A: sp.csr_matrix) -> dict:
+def _rel_row_sum(A: sp.csr_matrix) -> np.ndarray:
+    """|sum_j a_ij| / sum_j |a_ij| per row (0 for an empty row)."""
     rs = A @ np.ones(A.shape[1])
     absrow = np.asarray(abs(A).sum(axis=1)).ravel()
     with np.errstate(divide="ignore", invalid="ignore"):
-        rel = np.where(absrow > 0, np.abs(rs) / absrow, 0.0)
+        return np.where(absrow > 0, np.abs(rs) / absrow, 0.0)
+
+
+def row_sums(A: sp.csr_matrix) -> dict:
+    rel = _rel_row_sum(A)
     return {
         "rel_row_sum": _stats(rel),        # |sum_j a_ij| / sum_j |a_ij|
         "rows_zero_sum(rel<1e-12)": int((rel < 1e-12).sum()),
@@ -130,7 +134,7 @@ def block_size(A: sp.csr_matrix, candidates=range(2, 9)) -> dict:
 # Contiguous row blocks (e.g. two fields numbered one after the other). Application-agnostic:
 # blocks get generic names b0, b1, ...; a deck names its own split (`split:`), see docs/decks.md.
 
-ANALYSIS_VERSION = 2
+ANALYSIS_VERSION = 3   # 3: detectors renamed nnz_per_row / multi_feature
 _BLOCK_MIN_FRAC = 0.02      # a block has at least 2% of the rows (grid-edge rows are not a field)
 _SEG_MIN_GAIN = 0.2         # a change point must remove at least 20% of the feature's total variance
 _SEG_MAX_BLOCKS = 4
@@ -196,12 +200,12 @@ def _fro2(M: sp.csr_matrix) -> float:
     return float(np.dot(M.data, M.data))
 
 
-def block_stats(A: sp.csr_matrix, splits: list[int]) -> dict:
-    """Per-block statistics of the contiguous split given by the interior split rows."""
+def block_stats(A: sp.csr_matrix, splits: list[int], names: list[str] | None = None) -> dict:
+    """Per-block statistics of the contiguous split given by the interior split rows (names default b0, b1...)."""
     n = A.shape[0]
     edges = [0] + sorted(splits) + [n]
     nb = len(edges) - 1
-    names = [f"b{i}" for i in range(nb)]
+    names = names or [f"b{i}" for i in range(nb)]
     rows = np.repeat(np.arange(n, dtype=np.int64), np.diff(A.indptr))
     br = np.searchsorted(edges, rows, side="right") - 1
     bc = np.searchsorted(edges, A.indices.astype(np.int64), side="right") - 1
@@ -214,10 +218,7 @@ def block_stats(A: sp.csr_matrix, splits: list[int]) -> dict:
         a, b = edges[i], edges[i + 1]
         Aii = A[a:b, a:b].tocsr()
         sym = symmetry(Aii)
-        rs = Aii @ np.ones(b - a)
-        absrow = np.asarray(abs(Aii).sum(axis=1)).ravel()
-        with np.errstate(divide="ignore", invalid="ignore"):
-            rel = np.where(absrow > 0, np.abs(rs) / absrow, 0.0)
+        rel = _rel_row_sum(Aii)
         offv = Aii.tocoo(); offv = offv.data[offv.row != offv.col]
         blocks.append({
             "name": names[i], "rows": [int(a), int(b)], "nrows": int(b - a),
@@ -257,10 +258,7 @@ def row_features(A: sp.csr_matrix) -> dict[str, np.ndarray]:
         logd = np.log10(d)
     fin = np.isfinite(logd)
     logd = np.where(fin, logd, logd[fin].min() if fin.any() else 0.0)
-    rs = A @ np.ones(n)
-    absrow = np.asarray(abs(A).sum(axis=1)).ravel()
-    with np.errstate(divide="ignore", invalid="ignore"):
-        relrs = np.where(absrow > 0, np.abs(rs) / absrow, 0.0)
+    relrs = _rel_row_sum(A)
     i = np.arange(n)
     nonempty = nnz_row > 0
     mincol = np.where(nonempty, np.minimum.reduceat(A.indices, np.minimum(ip[:-1], max(A.nnz - 1, 0))), i)
@@ -280,8 +278,8 @@ def blocks(A: sp.csr_matrix) -> dict:
     """Fields numbered one after the other (contiguous row blocks). Both detectors are reported; their
     change points are APPROXIMATE (rows at a field edge can look like the other field): the zoom around
     each candidate and `sma-tools split-stats` let the agent pin and check the exact split.
-    - pattern: change points of nnz/row (fields with different stencils);
-    - coupling_stencil: change points of nnz/row, log10|diag| and relative row sum, merged.
+    - nnz_per_row: change points of nnz/row (fields with different stencils);
+    - multi_feature: change points of nnz/row, log10|diag| and relative row sum, merged.
     Coupling between the blocks (cross entries, relative Frobenius norm) is information, not a filter:
     strongly coupled fields (e.g. P0/P1 pressure) are still fields."""
     n = A.shape[0]
@@ -314,9 +312,9 @@ def blocks(A: sp.csr_matrix) -> dict:
                    "use it in a deck: `split: {name: [start, end], ...}` (names are yours), see docs/decks.md",
            "candidate_splits": cands, "detectors": {}}
     pat = [x["row"] for x in seg["nnz_per_row"]]
-    out["detectors"]["pattern"] = block_stats(A, pat) if pat else {"splits": []}
+    out["detectors"]["nnz_per_row"] = block_stats(A, pat) if pat else {"splits": []}
     cs = [c["row"] for c in cands]
-    out["detectors"]["coupling_stencil"] = block_stats(A, cs) if cs else {"splits": []}
+    out["detectors"]["multi_feature"] = block_stats(A, cs) if cs else {"splits": []}
     return out
 
 def eig_estimates(A: sp.csr_matrix, sym: bool) -> dict:
@@ -385,7 +383,7 @@ def hints(r: dict) -> list[str]:
         bs = r["block_size"]["candidates_consistent"][0]["block_size"]
         h.append(f"consistent {bs}x{bs} block structure: consider nodal/block AMG")
     bl = r.get("blocks", {}).get("detectors", {})
-    for det in ("pattern", "coupling_stencil"):
+    for det in ("nnz_per_row", "multi_feature"):
         dd = bl.get(det, {})
         if dd.get("splits"):
             desc = ", ".join(f"{b['name']} rows {b['rows'][0]}-{b['rows'][1]} "
@@ -444,3 +442,26 @@ def summary(r: dict) -> str:
     lines.append("hints:")
     lines += [f"  - {h}" for h in r["hints"]]
     return "\n".join(lines)
+
+
+def analyze_system(csr: Path, eigs: bool = False, force: bool = False) -> dict:
+    """analysis.json next to A.csr: computed, or reused when it matches this A.csr (sha256) and version."""
+    from .convert import sha256
+    out = csr.with_name("analysis.json")
+    h = sha256(csr)
+    old = json.loads(out.read_text()) if out.exists() else None
+    if (not force and old and old.get("csr_sha256") == h and old.get("analysis_version", 1) >= ANALYSIS_VERSION
+            and ("eigen_estimates" in old or not eigs)):
+        return old
+    r = analyze(str(csr), eigs=eigs)
+    r["csr_sha256"] = h
+    out.write_text(json.dumps(r, indent=2) + "\n")
+    return r
+
+
+def prepare(matrix: str, rhs: str, out: str, eigs: bool = False, force: bool = False) -> dict:
+    """A system directory from a matrix file: convert (A.csr, b.vec, system.json) + analyze (analysis.json).
+    Both steps are skipped when already done from the same sources."""
+    from .convert import convert
+    meta = convert(matrix, rhs, out, force)
+    return {"system": meta, "analysis": analyze_system(Path(out) / "A.csr", eigs, force)}

@@ -27,4 +27,4 @@ describe another version).
 | PETSc | GPU status: https://petsc.org/release/overview/gpu_roadmap/ ; solver table: https://petsc.org/release/overview/linear_solve_table/ |
 | PETSc | sources: https://gitlab.com/petsc/petsc |
 | MueLu | documentation index: https://trilinos.github.io/muelu_documentation.html ; user's guide: https://trilinos.github.io/pdfs/mueluguide.pdf |
-| Trilinos | doxygen https://docs.trilinos.org (not reachable from Jean Zay login nodes: use the installed sources) |
+| Trilinos | doxygen https://docs.trilinos.org (may be unreachable from cluster nodes: use the installed sources) |

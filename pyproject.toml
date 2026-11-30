@@ -7,13 +7,13 @@ name = "sma"
 version = "0.1.0"
 description = "solver-market-agentic: tooling for agents that choose and tune GPU AMG preconditioners"
 requires-python = ">=3.10"
-dependencies = ["numpy", "scipy", "pyyaml"]
+dependencies = ["numpy", "scipy", "pyyaml", "matplotlib"]
 
 [project.optional-dependencies]
-store = ["zstandard", "huggingface_hub"]
 test = ["pytest"]
 
 [project.scripts]
+sma = "sma.main:main"
 sma-tools = "sma.cli:main"
 
 [tool.setuptools.packages.find]

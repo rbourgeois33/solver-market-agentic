@@ -5,7 +5,7 @@ import pytest
 
 from sma import deck as D
 from sma import gpu
-from sma.campaign_state import amg_family, structure
+from sma.deck import amg_family
 
 PETSC = {"lib": "petsc", "solver": "cg", "split": {"P0": [0, 10], "P1": [10, 15]},
          "precond_params": {"pc_type": "fieldsplit", "pc_fieldsplit_type": "additive",
@@ -23,7 +23,7 @@ def v(d, n=15):
 
 
 def test_valid_decks():
-    assert structure(v(PETSC)) == "block" and structure(v({"lib": "petsc", "solver": "cg"})) == "monolithic"
+    v(PETSC)
     v(HYPRE)
 
 
@@ -74,14 +74,15 @@ def test_gpu_rules_see_through_fieldsplit():
     f = {x["key"]: x for x in gpu.classify(d)}
     assert f["fieldsplit_P1_mg_levels_pc_type"]["status"] == "host_only"       # sor under a split
     assert f["fieldsplit_P1_mg_coarse_pc_type"]["status"] == "exempt"
-    assert f["pc_type"]["status"] == "host_setup_unmeasured"                   # k = 0: allowed
+    assert f["pc_type"]["status"] == "host_setup"                              # k = 0: allowed
+    assert not any(x["key"] == "pc_type" for x in gpu.refused(d))
     assert any(x["key"] == "pc_type" for x in gpu.refused(d, setup_measured=True))  # k > 0: refused
 
 
 def test_gpu_rules_hypre_blocks():
     keys = {(x["key"], x["status"]) for x in gpu.refused(v(HYPRE))}
     assert ("blocks / b / CoarsenType", "host_only") in keys
-    assert ("blocks / b / AggInterpType", "ruled_out") in keys
+    assert ("blocks / b / AggInterpType", "do_not_try") in keys
     assert not any(k.startswith("blocks / a") for k, _ in keys)
 
 
@@ -104,7 +105,7 @@ MUELU = {"lib": "muelu", "solver": "Pseudoblock CG", "split": {"a": [0, 10], "b"
 def test_gpu_rules_muelu_teko():
     d = v(MUELU)
     bad = {x["key"]: x["status"] for x in gpu.refused(d)}
-    assert bad == {"Inverse Factory Library / ML2 / smoother: type / relaxation: type": "host_only"}
+    assert bad == {"Inverse Factory Library / ML2 / smoother: params / relaxation: type": "host_only"}
     hs = {x["key"] for x in gpu.refused(d, setup_measured=True)}
     assert "Inverse Factory Library / ML2 / aggregation: coloring algorithm (default)" in hs
     assert not any("ML1" in k and "coloring" in k for k in hs)
@@ -125,21 +126,22 @@ def test_pchypre_rules():
                               "fieldsplit_P0_pc_hypre_boomeramg_interp_type": "ext+i",
                               "fieldsplit_P1_pc_type": "hypre",
                               "fieldsplit_P1_pc_hypre_boomeramg_coarsen_type": "Falgout",
-                              "fieldsplit_P1_pc_hypre_boomeramg_relax_type_coarse": "Gaussian-elimination",
-                              "fieldsplit_P1_pc_hypre_boomeramg_agg_interptype": 6}})
+                              "fieldsplit_P1_pc_hypre_boomeramg_relax_type_coarse": "Gaussian-elimination"}})
     f = {x["key"]: x["status"] for x in gpu.classify(d)}
     assert f["fieldsplit_P0_pc_hypre_boomeramg_coarsen_type"] == "gpu"
     assert f["fieldsplit_P0_pc_hypre_boomeramg_relax_type_all"] == "gpu"
     assert f["fieldsplit_P0_pc_hypre_boomeramg_interp_type"] == "gpu"
     assert f["fieldsplit_P1_pc_hypre_boomeramg_coarsen_type"] == "host_only"
     assert f["fieldsplit_P1_pc_hypre_boomeramg_relax_type_coarse"] == "exempt"
-    assert f["fieldsplit_P0_pc_type"] == "host_setup_unmeasured"
-    assert f["fieldsplit_P1_pc_hypre_boomeramg_agg_interptype"] == "ruled_out"
+    assert f["fieldsplit_P0_pc_type"] == "host_setup"
     assert any(x["key"] == "fieldsplit_P0_pc_type" for x in gpu.refused(d, setup_measured=True))
 
 
+def refused(d):
+    return gpu.refused(D.validate(copy.deepcopy(d)))
+
+
 def test_muelu_mis2_needs_symmetrized_graph():
-    from sma.gpu import refused
     base = {"lib": "muelu", "solver": "Pseudoblock CG",
             "precond_params": {"smoother: type": "CHEBYSHEV", "aggregation: coloring algorithm": "mis2 aggregation"}}
     assert [f["status"] for f in refused(base)] == ["invalid"]
@@ -158,8 +160,7 @@ def test_muelu_mis2_needs_symmetrized_graph():
 
 
 def test_petsc_prolongator_filter_needs_cusparse():
-    from sma.gpu import refused
     d = {"lib": "petsc", "solver": "cg", "precond_params": {"pc_type": "gamg", "pc_gamg_prolongator_filter": 0.05}}
-    assert [f["status"] for f in refused(d)] == ["invalid"]  # driver default aijkokkos
+    assert [f["status"] for f in refused(d)] == ["invalid"]  # tools' default mat_type aijkokkos
     assert refused(dict(d, backend_params={"mat_type": "aijcusparse", "vec_type": "cuda"})) == []
     assert refused(dict(d, precond_params={"pc_type": "gamg", "pc_gamg_prolongator_filter": 0})) == []
