@@ -1,4 +1,4 @@
-"""Campaign creation (options shared by sma campaign and sma-tools campaign-init) and the dataset helpers."""
+"""Campaign creation and resume (sma campaign), agent permissions, Slurm state, and the dataset helpers."""
 import argparse
 import json
 
@@ -46,12 +46,17 @@ def test_init_needs_analysis(tmp_path, system):
         Campaign.init(tmp_path / "c", args("--system", str(system)))
 
 
-def test_scrub_and_leak_pattern_agree():
-    text = 'error in /lustre/fswork/projects/x/y/A.csr and /tmp/abc/run.log, /work/u/z.txt'
-    s = D.scrub(text)
-    assert "A.csr" in s and "run.log" in s and "z.txt" in s
+@pytest.mark.parametrize("path", ["/lustre/fswork/projects/x/y/A.csr", "/tmp/abc/run.log", "/p/project/u/z.txt",
+                                  "/global/cfs/cdirs/m1/A.csr", "/mnt/data/run.log"])
+def test_scrub_removes_any_local_path(path):
     import re
-    assert not re.search(D.LOCAL_ROOTS, s)
+    s = D.scrub(f"error in {path}, see it")
+    assert s == f"error in {path.rsplit('/', 1)[1]}, see it" and not re.search(D.LOCAL_PATH, s)
+
+
+def test_scrub_keeps_urls_and_relative_paths():
+    text = "see https://petsc.org/release/manualpages/PC/ and src/ksp/pc/impls/gamg/agg.c, rows/nnz, (a + b) / k"
+    assert D.scrub(text) == text
 
 
 def test_rhs_published_as_matrix_market(tmp_path):
@@ -61,3 +66,78 @@ def test_rhs_published_as_matrix_market(tmp_path):
     with gzip.open(tmp_path / "b.mtx.gz") as f:
         b = scipy.io.mmread(f)
     assert np.allclose(np.asarray(b).ravel(), [1.0, 2.5])
+
+
+@pytest.mark.parametrize("new", [100, 60])
+def test_resume_changes_budget_even_to_the_default(tmp_path, system, new):
+    from sma.campaign import main
+    c = tmp_path / "c"
+    main([str(c), "--system", str(system), "--budget", "40", "--no-agent"])
+    main([str(c), "--budget", str(new), "--no-agent"])
+    assert Campaign(c).params["budget"] == new
+
+
+def test_resume_reports_fixed_options(tmp_path, system, capsys):
+    from sma.campaign import main
+    c = tmp_path / "c"
+    main([str(c), "--system", str(system), "--no-agent"])
+    main([str(c), "--tol", "1e-8", "--no-agent"])  # even the default value: campaign.json decides
+    assert "--tol ignored" in capsys.readouterr().out and Campaign(c).params["budget"] == 100
+
+
+def test_agent_cannot_write_through_command_arguments(tmp_path, system, monkeypatch):
+    from sma.campaign import settings
+    monkeypatch.setenv("SMA_WORK", str(tmp_path / "work"))
+    s = settings(tmp_path / "c", system, "slurm")["permissions"]
+    allowed = " ".join(s["allow"])
+    assert "Bash(sort:" not in allowed and "Bash(uniq:" not in allowed  # sort -o FILE, uniq IN OUT
+    assert {"Bash(sma campaign:*)", "Bash(sma build:*)", "Bash(sma worker start:*)"} <= set(s["deny"])
+
+
+def test_slurm_state_without_accounting(tmp_path, monkeypatch):
+    import subprocess
+    from sma import slurm
+    monkeypatch.setenv("SMA_WORK", str(tmp_path))
+
+    def fake_run(cmd, **kw):
+        if cmd[0] == "sacct":
+            raise FileNotFoundError("sacct")
+        return subprocess.CompletedProcess(cmd, 0, "", "")  # squeue: not in the queue
+    monkeypatch.setattr(slurm.subprocess, "run", fake_run)
+    monkeypatch.setattr(slurm, "_young", lambda job: False)
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "sma-build-11.out").write_text(f"hostname\n{slurm.EXIT_MARK}0\n")
+    (tmp_path / "logs" / "sma-build-12.out").write_text(f"error\n{slurm.EXIT_MARK}2\n")
+    assert [slurm.state(j) for j in ("11", "12", "13")] == ["COMPLETED", "FAILED", "ENDED"]
+    assert slurm.wait(["11"], poll=0) == {"11": "COMPLETED"}
+
+
+def test_nvidia_smi_header():
+    from sma.worker.dispatcher import parse_nvidia_smi
+    h = "| NVIDIA-SMI 570.86.15     Driver Version: 570.86.15     CUDA Version: 12.8     |"
+    assert parse_nvidia_smi(h) == {"nvidia_driver": "570.86.15", "cuda_driver_api": "12.8"}
+
+
+def test_dataset_best_ignores_shared_node_runs(tmp_path):
+    rows = [{"matrix": "m", "gpu": "g", "k": 0, "tol": 1e-8, "valid": True, "cost_s": c, "node": n, "deck": d,
+             "run_id": d, "lib": "hypre", "solver": "pcg", "t_setup_median": 0, "t_solve_median": c}
+            for c, n, d in ((0.01, "shared", "fast-but-shared"), (0.02, "exclusive", "x"), (0.03, None, "old"))]
+    D._write_jsonl(tmp_path / "runs.jsonl", rows)
+    (tmp_path / "matrices.jsonl").write_text("")
+    assert [b["run_id"] for b in D.build(str(tmp_path))] == ["x"]
+
+
+def test_single_command(capsys):
+    from sma.cli import main
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    out = capsys.readouterr().out
+    assert "campaign DIR" in out and "run DECK" in out
+
+
+def test_builtin_poisson_system(tmp_path):
+    from sma.analyze import prepare
+    r = prepare("poisson3d:10", "ones", str(tmp_path / "s"))
+    assert r["system"]["nrows"] == 1000 and r["system"]["nnz"] == 1000 * 7 - 6 * 100
+    assert r["analysis"]["symmetry"]["numerically_symmetric"]
+    assert prepare("poisson3d:10", "ones", str(tmp_path / "s"))["system"].get("skipped")  # same source: reused

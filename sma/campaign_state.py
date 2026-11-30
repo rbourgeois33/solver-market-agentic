@@ -6,7 +6,7 @@
   <campaign>/runs/<id>/      deck.yaml + native inputs + result.json + lib.log
   <campaign>/queue/          worker queue (see sma/worker/dispatcher.py)
   <campaign>/note.md         the user's note to the agent (sma campaign --note)
-  <campaign>/decks/, work/   the agent's files (writable by `sma-tools shell`)
+  <campaign>/decks/, work/   the agent's files (writable by `sma shell`)
 """
 from __future__ import annotations
 
@@ -21,27 +21,34 @@ from pathlib import Path
 from . import deck as deckmod
 
 
+DEFAULTS = {"budget": 100, "tol": 1e-8, "solves_per_setup": 0, "libs": ",".join(deckmod.LIBS),
+            "krylov": ",".join(deckmod.KRYLOV_FAMILIES), "amg": ",".join(deckmod.AMG_FAMILIES),
+            "mem_limit_gb": None, "setup_repeats": None, "solve_repeats": 10, "warmup": 1}
+
+
 def add_campaign_args(p) -> None:
-    """The campaign parameters (fixed at creation), shared by `sma campaign` and `sma-tools campaign-init`."""
+    """The campaign parameters (fixed at creation, except the budget), for `sma campaign`. Every default is
+    None here, so that a resume knows which options were given (DEFAULTS fills the rest at creation)."""
     p.add_argument("--system", help="system directory (A.csr, b.vec, analysis.json); required for a new campaign")
-    p.add_argument("--budget", type=int, default=100, help="max number of configurations (default 100)")
-    p.add_argument("--tol", type=float, default=1e-8, help="target TRUE relative residual (default 1e-8)")
-    p.add_argument("--solves-per-setup", type=int, default=0,
+    p.add_argument("--budget", type=int, help="max number of configurations (default 100); on a resume, the new budget")
+    p.add_argument("--tol", type=float, help="target TRUE relative residual (default 1e-8)")
+    p.add_argument("--solves-per-setup", type=int,
                    help="k: cost = (t_setup + k t_solve) / k; 0 = solve time only (default)")
-    p.add_argument("--libs", default=",".join(deckmod.LIBS), help="allowed libraries (default: all)")
-    p.add_argument("--krylov", default=",".join(deckmod.KRYLOV_FAMILIES),
-                   help="allowed Krylov families: cg (symmetric methods), gmres, bicgstab (default: all)")
-    p.add_argument("--amg", default=",".join(deckmod.AMG_FAMILIES),
-                   help="allowed AMG families: classical (C/F splitting), aggregation (default: both)")
-    p.add_argument("--mem-limit-gb", type=float, default=None, help="GPU memory limit (default: GPU capacity)")
-    p.add_argument("--setup-repeats", type=int, default=None,
-                   help="timed setups per configuration (default: 1 if k = 0, else 5)")
-    p.add_argument("--solve-repeats", type=int, default=10, help="timed solves on the last setup (default 10)")
-    p.add_argument("--warmup", type=int, default=1, help="untimed setup + solve before timing (default 1)")
+    p.add_argument("--libs", help="allowed libraries (default: all)")
+    p.add_argument("--krylov", help="allowed Krylov families: cg (symmetric methods), gmres, bicgstab (default: all)")
+    p.add_argument("--amg", help="allowed AMG families: classical (C/F splitting), aggregation (default: both)")
+    p.add_argument("--mem-limit-gb", type=float, help="GPU memory limit (default: GPU capacity)")
+    p.add_argument("--setup-repeats", type=int, help="timed setups per configuration (default: 1 if k = 0, else 5)")
+    p.add_argument("--solve-repeats", type=int, help="timed solves on the last setup (default 10)")
+    p.add_argument("--warmup", type=int, help="untimed setup + solve before timing (default 1)")
 
 
-CAMPAIGN_ARGS = ("system", "budget", "tol", "solves_per_setup", "libs", "krylov", "amg", "mem_limit_gb",
-                 "setup_repeats", "solve_repeats", "warmup")
+CAMPAIGN_ARGS = ("system", *DEFAULTS)
+
+
+def given(a) -> list[str]:
+    """Campaign options given on the command line (not None), as option names."""
+    return [f"--{k.replace('_', '-')}" for k in CAMPAIGN_ARGS if getattr(a, k, None) is not None]
 
 
 class Campaign:
@@ -60,16 +67,17 @@ class Campaign:
             raise SystemExit("a new campaign needs --system")
         sysdir = Path(a.system).resolve()
         if not (sysdir / "A.csr").exists():
-            raise SystemExit(f"{sysdir} is not a system directory (sma-tools prepare MATRIX --out DIR)")
+            raise SystemExit(f"{sysdir} is not a system directory (sma prepare MATRIX --out DIR)")
         if not (sysdir / "analysis.json").exists():
-            raise SystemExit(f"{sysdir}/analysis.json missing (sma-tools prepare analyses the matrix)")
-        libs, krylov, amg = a.libs.split(","), a.krylov.split(","), a.amg.split(",")
+            raise SystemExit(f"{sysdir}/analysis.json missing (sma prepare analyses the matrix)")
+        v = {k: getattr(a, k, None) if getattr(a, k, None) is not None else DEFAULTS[k] for k in DEFAULTS}
+        libs, krylov, amg = v["libs"].split(","), v["krylov"].split(","), v["amg"].split(",")
         for name, got, ok in (("--libs", libs, deckmod.LIBS), ("--krylov", krylov, deckmod.KRYLOV_FAMILIES),
                               ("--amg", amg, deckmod.AMG_FAMILIES)):
             if set(got) - set(ok):
                 raise SystemExit(f"{name}: unknown {sorted(set(got) - set(ok))} (choose from {', '.join(ok)})")
-        budget, tol, solves_per_setup, mem_limit_gb = a.budget, a.tol, a.solves_per_setup, a.mem_limit_gb
-        setup_repeats, solve_repeats, warmup = a.setup_repeats, a.solve_repeats, a.warmup
+        budget, tol, solves_per_setup, mem_limit_gb = v["budget"], v["tol"], v["solves_per_setup"], v["mem_limit_gb"]
+        setup_repeats, solve_repeats, warmup = v["setup_repeats"], v["solve_repeats"], v["warmup"]
         d.mkdir(parents=True, exist_ok=True)
         (d / "runs").mkdir(exist_ok=True)
         (d / "queue").mkdir(exist_ok=True)
@@ -192,7 +200,7 @@ class Campaign:
                 break
             if (not orchestrated and hb.exists() and json.loads(hb.read_text()).get("state") == "exited"):
                 res = {"id": rid, "converged": False, "infra_error": True,
-                       "error": "worker exited (start it with sma-tools worker start)"}
+                       "error": "worker exited (start it with sma worker start)"}
                 break
             time.sleep(poll)
         else:
@@ -212,6 +220,8 @@ class Campaign:
         except Exception:
             entry["node"] = "unknown"
         entry["sma_commit"] = _git_commit()
+        from .build import read_stack
+        entry["stack"] = read_stack()  # versions + spack hashes of the libraries and CUDA toolkit (sma build)
         with open(self.dir / "journal.jsonl", "a") as f:
             f.write(json.dumps(entry) + "\n")
         return entry

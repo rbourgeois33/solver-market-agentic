@@ -7,7 +7,7 @@ same library; a request for another library stops the current driver and starts 
 under "driver_load" so the cost of switching libraries is visible in the journal.
 
 Queue directory layout (shared filesystem between the login node and the GPU node):
-  requests/<id>.req   written atomically by `sma-tools run` (tmp + rename); key `out` = result path
+  requests/<id>.req   written atomically by `sma run` (tmp + rename); key `out` = result path
   done/<id>.req       processed requests
   <out>               the result json (runs/<id>/result.json), written by the driver (or by the
                       dispatcher on driver failure)
@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -52,6 +53,23 @@ def write_json(path: Path, obj: dict) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, indent=2) + "\n")
     os.replace(tmp, path)
+
+
+def gpu_env() -> dict:
+    """NVIDIA driver version and the CUDA version it supports, recorded with every result (the CUDA toolkit the
+    drivers were built with is in $SMA_WORK/env/stack.json)."""
+    try:
+        out = subprocess.run(["nvidia-smi"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    return {"host": socket.gethostname(), **parse_nvidia_smi(out)}
+
+
+def parse_nvidia_smi(text: str) -> dict:
+    """{nvidia_driver, cuda_driver_api} from the header of plain `nvidia-smi` (None when absent)."""
+    drv = re.search(r"Driver Version:\s*([\d.]+)", text)
+    cuda = re.search(r"CUDA Version:\s*([\d.]+)", text)
+    return {"nvidia_driver": drv and drv.group(1), "cuda_driver_api": cuda and cuda.group(1)}
 
 
 class InfraError(RuntimeError):
@@ -177,6 +195,7 @@ def main(argv=None):
     drivers = {lib: Driver(lib, Path(a.bin) / f"sma_{lib}", Path(a.system), queue, a.launcher.split()) for lib in LIBS}
     last_activity = time.time()
     state = "idle"
+    node_env = gpu_env()
 
     def heartbeat():
         write_json(queue / "heartbeat.json", {
@@ -219,9 +238,11 @@ def main(argv=None):
                         raise InfraError(str(e)) from e
                     load_info = json.loads((queue / "drivers" / f"{lib}.json").read_text())
                 done = d.request(req, float(kv.get("timeout", 900)), out.parent / "lib.log")
-                if load_info is not None and out.exists():
+                if out.exists():
                     res = json.loads(out.read_text())
-                    res["driver_load"] = load_info
+                    res.update(node_env)
+                    if load_info is not None:
+                        res["driver_load"] = load_info
                     write_json(out, res)
                 res = json.loads(out.read_text()) if done is not None and out.exists() else {}
                 if res.get("driver_restart") or res.get("error"):

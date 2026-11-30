@@ -13,8 +13,8 @@ dependencies = ["numpy", "scipy", "pyyaml", "matplotlib"]
 test = ["pytest"]
 
 [project.scripts]
-sma = "sma.main:main"
-sma-tools = "sma.cli:main"
+sma = "sma.cli:main"
+sma-tools = "sma.cli:main"   # old name
 
 [tool.setuptools.packages.find]
 include = ["sma*"]

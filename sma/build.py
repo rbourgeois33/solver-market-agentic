@@ -1,4 +1,4 @@
-"""sma-tools build: libraries (spack, cache reuse) + the three drivers + parameter catalogues.
+"""sma build: libraries (spack, cache reuse) + the three drivers + parameter catalogues.
 
 Two steps, each runnable on its own with --step:
   concretize  render the spack environment for this machine, concretize, fetch the sources of what is
@@ -15,21 +15,51 @@ Every build is appended to $SMA_WORK/env/build_log.md.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import time
 
+from pathlib import Path
+
 from . import REPO_DIR, slurm, sma_work
 
 STACK = "kokkos kokkos-kernels umpire camp hypre petsc trilinos"
+# Recorded with every run (stack.json): what the measured libraries were built from.
+RECORDED = ("hypre", "petsc", "trilinos", "kokkos", "kokkos-kernels", "cuda")
+
+
+def stack_file() -> Path:
+    return sma_work() / "env" / "stack.json"
+
+
+def write_stack() -> int:
+    """$SMA_WORK/env/stack.json: version and spack hash of the libraries and CUDA toolkit the drivers link."""
+    out = subprocess.run(["bash", "-c", f"spack -e {sma_work() / 'env'} find --json {' '.join(RECORDED)}"],
+                         cwd=REPO_DIR, capture_output=True, text=True)
+    if out.returncode:
+        print(out.stderr[-2000:], flush=True)
+        return out.returncode
+    specs = {s["name"]: {"version": s["version"], "spack_hash": s["hash"][:7]} for s in json.loads(out.stdout)}
+    stack_file().write_text(json.dumps(specs, indent=2) + "\n")
+    print(f"stack: {stack_file()}: " + ", ".join(f"{k} {v['version']}/{v['spack_hash']}" for k, v in specs.items()))
+    return 0
+
+
+def read_stack() -> dict | None:
+    """The recorded stack (None before the first build that writes it)."""
+    try:
+        return json.loads(stack_file().read_text())
+    except (OSError, ValueError):
+        return None
 
 
 def _log(entry: str) -> None:
     p = sma_work() / "env" / "build_log.md"
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "a") as f:
-        f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M')} sma-tools build\n{entry}\n")
+        f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M')} sma build\n{entry}\n")
 
 
 def _run(cmd: str) -> int:
@@ -53,9 +83,11 @@ def step(name: str, rebuild: bool) -> int:
     if name == "install":
         rc = _run(f"{env} spack uninstall -y -a --dependents {STACK}") if rebuild else 0
         rc = rc or _run(f"{env} spack install --fail-fast") or _run("drivers/build.sh")
-        return rc or _run("sma-tools catalog")
+        return rc or write_stack() or _run("sma catalog")
     if name == "drivers":
-        return _run("drivers/build.sh")
+        return _run("drivers/build.sh") or write_stack()
+    if name == "stack":
+        return write_stack()
     raise SystemExit(f"unknown step {name}")
 
 
@@ -75,20 +107,20 @@ def build(mode: str, rebuild: bool, only: str | None = None, drivers: bool = Fal
         _log(("OK" if rc == 0 else "FAILED") + f" (local: {', '.join(steps)})")
         return rc
     if drivers:
-        rc = slurm.run_and_wait("cpu", ["sma-tools", "build", "--step", "drivers"], "sma-drivers")
+        rc = slurm.run_and_wait("cpu", ["sma", "build", "--step", "drivers"], "sma-drivers")
         _log(("OK" if rc == 0 else "FAILED") + " (drivers)")
         return rc
-    j1 = slurm.sbatch("cpu", ["sma-tools", "build", "--step", "concretize"], "sma-concretize")
-    j2 = slurm.sbatch("gpu", ["sma-tools", "build", "--step", "install", *rb], "sma-build",
+    j1 = slurm.sbatch("cpu", ["sma", "build", "--step", "concretize"], "sma-concretize")
+    j2 = slurm.sbatch("gpu", ["sma", "build", "--step", "install", *rb], "sma-build",
                       [f"--dependency=afterok:{j1}", "--time=02:00:00"])
     print(f"submitted: concretize + fetch job {j1}, GPU build job {j2} (waiting; logs in {slurm.log_dir()})",
           flush=True)
     states = slurm.wait([j1, j2])
-    ok = all(s == "COMPLETED" for s in states.values())
+    ok = all(s in slurm.OK for s in states.values())
     report = (f"jobs: {j1} {states[j1]}, {j2} {states[j2]} (rebuild={rebuild})\n"
               f"concretize log: {slurm.log_of(j1)}\nGPU build log: {slurm.log_of(j2)}\n"
-              f"--- end of the {'GPU build' if states[j1] == 'COMPLETED' else 'concretize'} log ---\n"
-              + slurm.tail(slurm.log_of(j2 if states[j1] == "COMPLETED" else j1)))
+              f"--- end of the {'GPU build' if states[j1] in slurm.OK else 'concretize'} log ---\n"
+              + slurm.tail(slurm.log_of(j2 if states[j1] in slurm.OK else j1)))
     print(report)
     _log(("OK" if ok else "FAILED") + "\n```\n" + report + "\n```")
     return 0 if ok else 1

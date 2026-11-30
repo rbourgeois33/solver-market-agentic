@@ -1,6 +1,6 @@
 """Parameter catalogues: every parameter each installed library accepts, from the library itself.
 
-Built once per library build (`sma-tools catalog`, on a GPU node: the drivers initialise CUDA):
+Built once per library build (`sma catalog`, on a GPU node: the drivers initialise CUDA):
   hypre  : hypre_params.json, generated from the installed headers at driver build time
            (drivers/hypre/gen_params.py): every setter, its C signature and the header's doc comment.
   muelu  : `sma_muelu --catalog`: MueLu::MasterList (all MueLu parameters + defaults),
@@ -11,7 +11,7 @@ Built once per library build (`sma-tools catalog`, on a GPU node: the drivers in
 Trilinos parts are then enriched from the sources of the built version (sma/srcscan.py): allowed values
 of string parameters (user guide tables + values the code compares them to), keys the code reads but
 does not declare ("source-only"), and declared MueLu keys that no code reads (no effect).
-Stored in $SMA_WORK/share/sma/params/<lib>.json; read by `sma-tools params`.
+Stored in $SMA_WORK/share/sma/params/<lib>.json; read by `sma params`.
 The sources of the built versions (user guides included) are extracted from the spack source cache
 into $SMA_WORK/share/sma/src/<lib>-<version>/ for the agent to read offline.
 """
@@ -327,14 +327,14 @@ def show(lib: str, grep: str | None = None, section: str | None = None, full: bo
          all_: bool = False) -> str:
     p = params_dir() / f"{lib}.json"
     if not p.exists():
-        raise SystemExit(f"no catalogue for {lib}: run `sma-tools build` (it builds the catalogues)")
+        raise SystemExit(f"no catalogue for {lib}: run `sma build` (it builds the catalogues)")
     d = json.loads(p.read_text())
     rx = re.compile(grep, re.I) if grep else None
     keep = lambda e: rx is None or rx.search(e["name"]) or rx.search(e.get("doc") or "") or \
         any(rx.search(v) for v in (e.get("values") or {}))
     out = []
     if lib in ("hypre", "muelu"):
-        out.append(f"GPU rules for values (smoothers, coarsening, ...): sma-tools params {lib} --gpu")
+        out.append(f"GPU rules for values (smoothers, coarsening, ...): sma params {lib} --gpu")
     if lib == "hypre":
         out.append("deck key = <Name> (indexed kinds: \"<Name>:k\"); precond_params -> amg, "
                    "solver_params -> the chosen solver. kinds: int real int_k real_k int_array real_array "
@@ -376,7 +376,7 @@ def show(lib: str, grep: str | None = None, section: str | None = None, full: bo
             out.append("[teko] inverse types available (\"Type\" of an entry, or an \"Inverse Type\" value): "
                        + ", ".join(teko["inverses"]))
     else:
-        out.append("GPU rules for values (pc_type, ksp_type, mat_type ...): sma-tools params petsc --gpu")
+        out.append("GPU rules for values (pc_type, ksp_type, mat_type ...): sma params petsc --gpu")
         hidden = 0
         for e in d["params"]:
             if not all_ and e["seen_in"] != "all" and all(_petsc_host_only_scenario(x) for x in e["seen_in"]):

@@ -1,4 +1,4 @@
-"""Render spack/spack.yaml.in into $SMA_WORK/env/spack.yaml for this machine (sma-tools build does it)."""
+"""Render spack/spack.yaml.in into $SMA_WORK/env/spack.yaml for this machine (sma build does it)."""
 import os
 import subprocess
 from pathlib import Path

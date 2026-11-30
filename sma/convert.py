@@ -1,5 +1,8 @@
 """Convert a linear system (MatrixMarket or PETSc binary) to the SMA binary format.
 
+A built-in test matrix is also accepted instead of a file, to try the tools without a matrix of your own:
+`poisson2d:N` (5-point Laplacian on an N x N grid) or `poisson3d:N` (7-point, N x N x N), Dirichlet, SPD.
+
 Output directory layout (a "system"):
   A.csr        matrix (sma.csr_io format)
   b.vec        right-hand side
@@ -9,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 
@@ -95,7 +99,26 @@ def _detect(path: Path) -> str:
     raise ValueError(f"{path}: unknown format")
 
 
+SYNTHETIC = re.compile(r"^poisson([23])d:(\d+)$")
+
+
+def synthetic(spec: str) -> sp.csr_matrix | None:
+    """poisson2d:N / poisson3d:N (see the module docstring), or None if spec is not one."""
+    m = SYNTHETIC.match(str(spec))
+    if not m:
+        return None
+    dim, n = int(m.group(1)), int(m.group(2))
+    t = sp.diags([-np.ones(n - 1), 2 * np.ones(n), -np.ones(n - 1)], [-1, 0, 1], format="csr")
+    eye = sp.identity(n, format="csr")
+    if dim == 2:
+        return sp.csr_matrix(sp.kron(t, eye) + sp.kron(eye, t))
+    return sp.csr_matrix(sp.kron(sp.kron(t, eye), eye) + sp.kron(sp.kron(eye, t), eye) + sp.kron(sp.kron(eye, eye), t))
+
+
 def load_matrix(path: Path) -> sp.csr_matrix:
+    A = synthetic(str(path))
+    if A is not None:
+        return A
     fmt = _detect(path)
     if fmt == "mtx":
         A = scipy.io.mmread(path)  # multithreaded fast_matrix_market parser (scipy >= 1.12)
@@ -122,7 +145,10 @@ def load_rhs(spec: str, n: int) -> np.ndarray:
 
 
 def _source_ids(matrix: str, rhs: str) -> dict:
-    ids = {"source_matrix": str(Path(matrix).resolve()), "source_matrix_sha256": sha256(Path(matrix))}
+    if SYNTHETIC.match(matrix):  # built-in matrix: its name identifies it
+        ids = {"source_matrix": matrix, "source_matrix_sha256": hashlib.sha256(matrix.encode()).hexdigest()}
+    else:
+        ids = {"source_matrix": str(Path(matrix).resolve()), "source_matrix_sha256": sha256(Path(matrix))}
     if rhs in ("ones", "zeros"):
         ids.update(source_rhs=rhs, source_rhs_sha256=None)
     else:

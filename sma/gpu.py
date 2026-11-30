@@ -9,7 +9,7 @@ Statuses (one vocabulary, also used by the catalogue view):
 
 Rules apply to EFFECTIVE values: the defaults of the libraries and of the tools are checked too (e.g.
 MueLu's default Symmetric Gauss-Seidel smoother, PETSc's mat_type aijkokkos set by the tools).
-`sma-tools run` refuses a deck with a refused finding before running it (not charged).
+`sma run` refuses a deck with a refused finding before running it (not charged).
 """
 from __future__ import annotations
 
@@ -249,7 +249,7 @@ def value_status(lib: str, key: str, value) -> str | None:
 
 
 def show(lib: str) -> str:
-    """Human-readable rules for one library (sma-tools params LIB --gpu)."""
+    """Human-readable rules for one library (sma params LIB --gpu)."""
     R = rules()
     d = {lib: R[lib]}
     if lib in R["setup_rules"]:

@@ -1,4 +1,4 @@
-# Template rendered by `sma-tools build` (step concretize) into $SMA_WORK/env/spack.yaml.
+# Template rendered by `sma build` (step concretize) into $SMA_WORK/env/spack.yaml.
 # The CUDA arch comes from $SMA_CUDA_ARCH (machine env.sh) or the GPU of the node.
 # Changes go here (or in the overlay repo spack/repo), never in the rendered copy: it is rewritten.
 spack:

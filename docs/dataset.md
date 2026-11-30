@@ -16,16 +16,17 @@ No hypotheses, comments or reasoning: decks and measurements only.
 | file | content |
 |---|---|
 | `best.jsonl` | best valid configuration per (matrix, GPU, k, tol): `time_per_solve_ms`, `iterations`, `setup_ms`, deck |
-| `runs.jsonl` | every configuration run, valid or not (`error` says why), same readable columns first |
+| `runs.jsonl` | every configuration run, valid or not (`error` says why), same readable columns first; `node` (exclusive or shared), `cuda`, `nvidia_driver`, `stack` (version and spack hash of each library) |
 | `matrices.jsonl`, `matrices/<name>/` | `A.mtx.gz` (MatrixMarket), `b.mtx.gz` (or rhs `ones`), `A.csr` + `b.vec` (binary, `sma/csr_io.py`), `info.json` (origin, blocks, analysis) |
-| `best/<matrix>/<gpu>/k<k>_tol<tol>.yaml` | the best deck, runnable with `sma-tools run` |
+| `best/<matrix>/<gpu>/k<k>_tol<tol>.yaml` | the best deck, runnable with `sma run` |
 | `excluded_runs.json` | runs never added, with the reason (they measured something else than their deck: driver bugs fixed since) |
 | `README.md` | dataset card (leaderboard, matrices, how configurations are measured), generated |
 
 - A matrix already present (same binary content) is not added twice: its entry gets the new name in `also_from`.
 - The best configuration is the lowest valid cost (`time_per_solve_ms` = (t_setup + k t_solve) / k, k = 0:
-  solve time only), whatever the node; repeats of the same deck are listed.
-- Local paths are stripped from everything published.
+  solve time only) among runs on an exclusive node (shared-node timings are noisier; runs recorded before
+  the node was, are kept); repeats of the same deck are listed.
+- Local paths are stripped from everything published: any absolute path keeps only its file name.
 
 ## Commands
 

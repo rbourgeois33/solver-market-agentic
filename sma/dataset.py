@@ -8,7 +8,7 @@ Layout of DATASET_DIR (a Hugging Face dataset repository):
   best.jsonl                         best valid configuration per (matrix, gpu, k, tol)
   matrices/<name>/A.mtx.gz, b.mtx.gz (or rhs "ones"), A.csr + b.vec (binary CSR, sma/csr_io.py),
                                      info.json (provenance + analysis)
-  best/<name>/<gpu>/k<k>_tol<tol>.yaml   the best deck, runnable with sma-tools run
+  best/<name>/<gpu>/k<k>_tol<tol>.yaml   the best deck, runnable with sma run
   excluded_runs.json                 {run_id: reason}: runs of a campaign that are never added (they
                                      measured something else than their deck: driver bugs fixed since)
 
@@ -16,7 +16,7 @@ Separate from campaigns (a campaign never writes here): `sma dataset` (sma/datas
 adds matrices and campaign results, builds the tables and card, and publishes to Hugging Face.
 See docs/dataset.md.
 
-Best = lowest cost among valid runs.
+Best = lowest cost among valid runs measured on an exclusive node.
 """
 from __future__ import annotations
 
@@ -37,8 +37,8 @@ DEFAULT_REPO = "moletteremi/solver-market-agentic-database"   # the project's pu
 RUN_FIELDS = ["matrix", "gpu", "k", "tol", "lib", "lib_version", "solver", "deck", "valid", "cost_s",
               "t_setup_median", "t_setup_min", "t_setup_max", "t_solve_median", "t_solve_min", "t_solve_max",
               "iterations", "true_relres", "gpu_mem_peak_bytes", "operator_complexity", "grid_complexity",
-              "levels", "level_rows", "level_nnz", "error", "setup_repeats", "solve_repeats", "date", "run_id",
-              "campaign", "sma_commit"]
+              "levels", "level_rows", "level_nnz", "error", "setup_repeats", "solve_repeats", "node", "cuda",
+              "nvidia_driver", "stack", "date", "run_id", "campaign", "sma_commit"]
 
 
 def _slug(s: str) -> str:
@@ -60,13 +60,15 @@ def _run_date(run_id: str) -> dt.datetime | None:
     return dt.datetime.strptime(m.group(1), "%Y%m%d-%H%M%S") if m else None
 
 
-LOCAL_ROOTS = r"/(?:lustre|linkhome|gpfs\w*|home|tmp|scratch|work)/"
+# An absolute local path: a '/' that does not follow a word character, ':' or '/' (so not a relative path, a
+# URL or a ratio like rows/nnz), then at least one directory. Machine-independent: any mount point matches.
+LOCAL_PATH = r"(?<![\w:/.~])/(?:[^\s/\"'`()\[\]{}<>,;]+/)+"
 
 
 def scrub(text: str) -> str:
-    """Remove local paths (account, project, build dirs) from text that is published."""
+    """Remove local paths (account, project, build dirs) from text that is published: keep the file name."""
     text = re.sub(r"/\S*?/spack-src/", "", text)  # library sources: keep packages/<pkg>/src/... only
-    return re.sub(rf"({LOCAL_ROOTS[:-1]}\S*/)([^/\s\"']+)", r"\2", text)
+    return re.sub(LOCAL_PATH, "", text)
 
 
 def _matrix_entry(ds: Path, csr_sha256: str) -> dict | None:
@@ -264,7 +266,7 @@ def publish(ds_dir: str, repo: str, new: bool = False) -> None:
     ds = Path(ds_dir)
     build(ds_dir)
     leaks = [str(p.relative_to(ds)) for p in ds.rglob("*") if p.suffix in (".json", ".jsonl", ".md", ".yaml")
-             and ".cache" not in p.parts and re.search(LOCAL_ROOTS, p.read_text(errors="replace"))]
+             and ".cache" not in p.parts and re.search(LOCAL_PATH, p.read_text(errors="replace"))]
     if leaks:
         raise SystemExit(f"local paths in {leaks}: not published (see dataset.scrub)")
     missing = [] if new else _remote_missing(ds, repo)
@@ -309,6 +311,9 @@ def add_campaign(campaign: str, ds_dir: str) -> tuple[int, int]:
                                         "levels", "level_rows", "level_nnz")},
                "error": scrub(r.get("error") or "")[:2000],
                "setup_repeats": params.get("setup_repeats"), "solve_repeats": params.get("solve_repeats"),
+               # node: exclusive | shared (shared-node timings are noisier: never the best of the dataset)
+               "node": e.get("node"), "cuda": ((e.get("stack") or {}).get("cuda") or {}).get("version"),
+               "nvidia_driver": r.get("nvidia_driver"), "stack": e.get("stack"),
                "date": when.isoformat() if when else None, "run_id": e["id"], "campaign": cdir.name,
                "sma_commit": e.get("sma_commit") or ""}
         rows.append({k: row.get(k) for k in RUN_FIELDS})
@@ -332,7 +337,7 @@ def _readable(r: dict) -> dict:
 
 def build(ds_dir: str) -> list[dict]:
     ds = Path(ds_dir)
-    runs = [r for r in _read_jsonl(ds / "runs.jsonl") if r["valid"] and r["cost_s"]]
+    runs = [r for r in _read_jsonl(ds / "runs.jsonl") if r["valid"] and r["cost_s"] and r.get("node") != "shared"]
     groups: dict[tuple, list[dict]] = {}
     for r in runs:
         groups.setdefault((r["matrix"], r["gpu"], r["k"], r["tol"]), []).append(r)
@@ -359,7 +364,8 @@ def build(ds_dir: str) -> list[dict]:
     _write_jsonl(ds / "best.jsonl", best)
     # runs: the same readable columns first (viewer), raw seconds kept
     _write_jsonl(ds / "runs.jsonl", [{"matrix": r["matrix"], "gpu": r["gpu"], **_readable(r),
-                                     **{k: v for k, v in r.items() if k not in ("matrix", "gpu") and k not in READABLE}}
+                                     **{k: v for k, v in r.items() if k not in ("matrix", "gpu") and k not in READABLE},
+                                     "error": scrub(r.get("error") or "")}  # rows added before a scrub fix too
                                     for r in allruns])
     (ds / "README.md").write_text(_card(ds, best))
     return best
@@ -425,7 +431,7 @@ def _card(ds: Path, best: list[dict]) -> str:
         "  format in solver-market-agentic `sma/csr_io.py`), right-hand side, `info.json`.",
         "",
         "A deck uses each library's own parameter names; it runs with the `solver-market-agentic` tools",
-        "(`sma dataset get MATRIX`, then `sma-tools run DECK`). Library versions: see `lib_version`.",
+        "(`sma dataset get MATRIX`, then `sma run DECK`). Library versions: see `lib_version`.",
         "",
     ]
     return "\n".join(lines)

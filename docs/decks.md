@@ -49,24 +49,31 @@ AMG family: hypre = classical; MueLu = aggregation; PETSc = classical with `pc_t
 `pc_gamg_type: classical` (in any block), aggregation otherwise.
 
 Every accepted name, with type, default and doc text, comes from the installed library itself:
-`sma-tools params hypre|muelu|petsc [--grep REGEX] [--section S] [--full]` (built by `sma-tools catalog`
+`sma params hypre|muelu|petsc [--grep REGEX] [--section S] [--full]` (built by `sma catalog`
 on the GPU node after each build). hypre's tables are generated from its headers at driver build time,
 so every setter taking plain values is accepted; the few that are not (per-row data, files,
 callbacks) are listed with the reason.
 
-**GPU only**: values that run on the host are refused by `sma-tools run` (not charged), using the rules
-and evidence in `sma/gpu_support.yaml` (`sma-tools params LIB --gpu`; `sma-tools gpu-check DECK` to
-check without running; the statuses are listed in `sma/gpu.py`). Rules apply to effective values,
-library defaults and the tools' defaults included (MueLu's default smoother is Symmetric Gauss-Seidel,
-which runs on the host). The coarsest-level solve is exempt: a host
-direct solve or a GPU smoother are both allowed there. Host setup options (e.g. MueLu
-`"aggregation: backend": host`, and MueLu's default `"aggregation: coloring algorithm": serial`) are allowed
-when the setup is not measured (k = 0) and refused when it is (k > 0). Methods that are clearly
-bad on GPU are on a do-not-try list (refused, no justification given): MueLu unsmoothed aggregation,
-MT Gauss-Seidel smoothers, hypre AggInterpType 6.
-Invalid combinations are refused the same way, with the reason: MueLu MIS2 coloring without a symmetrized
-graph (MueLu throws), PETSc `pc_gamg_prolongator_filter` > 0 with aijkokkos (crashes in PETSc 3.26.1; it runs
-with aijcusparse).
+## GPU only
+
+This page is the reference for the rule; the rules themselves, with their evidence (a documentation quote or
+a source location), are in `sma/gpu_support.yaml` (`sma params LIB --gpu`). `sma gpu-check DECK` shows the
+status of every value of a deck without running it; the statuses are listed in `sma/gpu.py`.
+
+- **Host values are refused** by `sma run`, before running and without charging the budget. Rules apply to
+  effective values, library defaults and the tools' defaults included (MueLu's default smoother, Symmetric
+  Gauss-Seidel, runs on the host). A value with no rule is allowed.
+- **The coarsest-level solve is exempt**: a host direct solve and a GPU smoother are both allowed there.
+- **Host setup steps** (e.g. MueLu `"aggregation: backend": host`, and MueLu's default
+  `"aggregation: coloring algorithm": serial`) are allowed when the setup is not measured (k = 0) and refused
+  when it is (k > 0).
+- **Do-not-try list**: methods that are clearly bad on GPU are refused, without justification: MueLu
+  unsmoothed aggregation, MT Gauss-Seidel smoothers, hypre AggInterpType 6.
+- **Invalid combinations** are refused with the reason: MueLu MIS2 coloring without a symmetrized graph
+  (MueLu throws), PETSc `pc_gamg_prolongator_filter` > 0 with aijkokkos (crashes in PETSc 3.26.1; it runs
+  with aijcusparse).
+
+## Driver notes
 
 PETSc driver: `log_view: ""` prints the per-run PETSc log into `runs/<id>/lib.log` (driver restarted after
 it); matrix options other than `mat_type` (e.g. `mat_cusparse_spmv_alg` in backend_params) get a fresh matrix
@@ -81,44 +88,44 @@ hierarchy in float, applied in the double-precision Belos solve. The float copy 
 When the system is made of fields numbered one after the other (e.g. two unknown types), a deck can
 precondition each contiguous row block on its own. `split:` maps block names (yours: letters and digits)
 to row ranges `[start, end]` (end excluded), in row order, covering every row. The system's
-`analysis.json` (`blocks`) proposes candidates (approximate: use its `zoom` and `sma-tools split-stats`
+`analysis.json` (`blocks`) proposes candidates (approximate: use its `zoom` and `sma split-stats`
 to fix the exact boundary). The library keys stay native:
 
 ```yaml
 # PETSc: PCFIELDSPLIT, one IS per split name (the driver sets them), options fieldsplit_<name>_...
 lib: petsc
 solver: cg
-split: {a: [0, 2332800], b: [2332800, 2827009]}
+split: {b0: [0, 1000], b1: [1000, 1500]}
 precond_params:
   pc_type: fieldsplit
   pc_fieldsplit_type: additive          # multiplicative, symmetric_multiplicative, schur
-  fieldsplit_a_ksp_type: preonly
-  fieldsplit_a_pc_type: gamg
-  fieldsplit_b_ksp_type: preonly
-  fieldsplit_b_pc_type: hypre           # PCHYPRE (BoomerAMG): fieldsplit_b_pc_hypre_boomeramg_* options
+  fieldsplit_b0_ksp_type: preonly
+  fieldsplit_b0_pc_type: gamg
+  fieldsplit_b1_ksp_type: preonly
+  fieldsplit_b1_pc_type: hypre           # PCHYPRE (BoomerAMG): fieldsplit_b1_pc_hypre_boomeramg_* options
 ```
 ```yaml
 # hypre: additive block-Jacobi, one BoomerAMG per block (its own HYPRE_BoomerAMGSet<Name> keys)
 lib: hypre
 solver: pcg
-split: {a: [0, 2332800], b: [2332800, 2827009]}
+split: {b0: [0, 1000], b1: [1000, 1500]}
 blocks:
-  a: {precond_params: {CoarsenType: 8, InterpType: 6, RelaxType: 18}}
-  b: {precond_params: {CoarsenType: 8, InterpType: 14, RelaxType: 18}}
+  b0: {precond_params: {CoarsenType: 8, InterpType: 6, RelaxType: 18}}
+  b1: {precond_params: {CoarsenType: 8, InterpType: 14, RelaxType: 18}}
 ```
 ```yaml
 # MueLu: Teko block preconditioner (Stratimikos ParameterList: inverse library, blocks numbered from 1
 # in split order); "Type: MueLu" entries take MueLu ParameterList keys. Block preconditioner types and
-# inverse types of this build: sma-tools params muelu --section teko
+# inverse types of this build: sma params muelu --section teko
 lib: muelu
 solver: Pseudoblock CG
-split: {a: [0, 2332800], b: [2332800, 2827009]}
+split: {b0: [0, 1000], b1: [1000, 1500]}
 precond_params:
   Inverse Type: BJ
   Inverse Factory Library:
-    BJ: {Type: Block Jacobi, Inverse Type 1: A, Inverse Type 2: B}
-    A: {Type: MueLu, "smoother: type": CHEBYSHEV}
-    B: {Type: MueLu, "smoother: type": CHEBYSHEV}
+    BJ: {Type: Block Jacobi, Inverse Type 1: M0, Inverse Type 2: M1}
+    M0: {Type: MueLu, "smoother: type": CHEBYSHEV}
+    M1: {Type: MueLu, "smoother: type": CHEBYSHEV}
 ```
 - The off-diagonal blocks are ignored by additive / Jacobi forms and used by multiplicative / Gauss-Seidel /
   Schur forms (library-dependent). A symmetric Krylov method (CG) needs a symmetric form.

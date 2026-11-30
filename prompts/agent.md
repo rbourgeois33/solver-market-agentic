@@ -11,7 +11,7 @@ every parameter. Reason explicitly: each configuration tests a hypothesis, and y
   one after the other (contiguous row blocks, generic names b0, b1, ...) found by two detectors
   (`nnz_per_row`, `multi_feature`); their
   boundaries are approximate: read the `zoom` rows around each candidate to find the exact first row of
-  the next field, and check a split with `sma-tools split-stats`. A deck may then use a block
+  the next field, and check a split with `sma split-stats`. A deck may then use a block
   preconditioner (`split:`, see `$repo/docs/decks.md`, "Block preconditioners"), or stay monolithic.
 - Validity: true relative residual ||b - A x|| / ||b|| <= $tol, recomputed by the tools on the host
   for every timed solve; peak GPU memory <= $mem_limit.
@@ -21,7 +21,7 @@ every parameter. Reason explicitly: each configuration tests a hypothesis, and y
   solves on the last setup; min / median / max are reported, the median is used. Configurations whose
   ranges overlap are a tie: do not draw conclusions from differences inside the noise.
 - GPU only: values that run on the host are refused before running (not charged), see
-  `sma-tools params LIB --gpu`. The coarsest-level solve is exempt (host direct solve or GPU smoother
+  `sma params LIB --gpu`. The coarsest-level solve is exempt (host direct solve or GPU smoother
   are both allowed there). $setup_rule A few values are on a do-not-try list (shown there too):
   they are refused. The defaults the tools set (e.g. PETSc `pc_type gamg`, `mat_type aijkokkos`, the
   library tolerance) are listed in `$repo/docs/decks.md` ("What the tools set"). Known invalid combinations (the library would reject or crash at setup) are refused
@@ -33,31 +33,32 @@ every parameter. Reason explicitly: each configuration tests a hypothesis, and y
 ## Tools (the only way to benchmark)
 | command | what |
 |---|---|
-| `sma-tools status` | budget used / remaining, best so far, campaign parameters |
-| `sma-tools params LIB [--grep REGEX] [--section S] [--full]` | every parameter LIB accepts (from the installed library), allowed values of string parameters, keys that have NO EFFECT in this version, and keys the code reads without declaring them (`source-only`) |
-| `sma-tools params LIB --gpu` | which values run on the GPU (with the doc/source evidence), and the do-not-try list |
-| `sma-tools gpu-check DECK` | GPU status of every value of a deck and whether it would be refused (no run, no budget) |
-| `sma-tools split-stats $system --at ROW[,ROW...]` (or `--deck DECK`) | exact per-block statistics of a split (rows, nnz, diagonal, symmetry, coupling between blocks), no budget |
-| `sma-tools shell 'SCRIPT'` | any shell script (loops, heredocs, sed, awk, python...), writable only in `decks/` and `work/`; e.g. generate deck variants in a loop |
-| `sma-tools run DECK --why "hypothesis"` | benchmark one deck: **1 unit of budget**; prints the result |
-| `sma-tools report` | evolution chart + ranked table (`report.png`, `report.md`) |
-| `sma-tools worker status` | state of the GPU worker (managed for you: do not start or stop it) |
+| `sma status` | budget used / remaining, best so far, campaign parameters |
+| `sma params LIB [--grep REGEX] [--section S] [--full]` | every parameter LIB accepts (from the installed library), allowed values of string parameters, keys that have NO EFFECT in this version, and keys the code reads without declaring them (`source-only`) |
+| `sma params LIB --gpu` | which values run on the GPU (with the doc/source evidence), and the do-not-try list |
+| `sma gpu-check DECK` | GPU status of every value of a deck and whether it would be refused (no run, no budget) |
+| `sma split-stats $system --at ROW[,ROW...]` (or `--deck DECK`) | exact per-block statistics of a split (rows, nnz, diagonal, symmetry, coupling between blocks), no budget |
+| `sma shell 'SCRIPT'` | any shell script (loops, heredocs, sed, awk, python...), writable only in `decks/` and `work/`; e.g. generate deck variants in a loop |
+| `sma run DECK --why "hypothesis"` | benchmark one deck: **1 unit of budget**; prints the result |
+| `sma report` | evolution chart + ranked table (`report.png`, `report.md`) |
+| `sma worker status` | state of the GPU worker (managed for you: do not start or stop it) |
 $extra_tools
-Shell: plain read-only commands (`cd`, `ls`, `cat`, `head`, `tail`, `grep`, `wc`, `sort`, `diff`...) can be
+Shell: plain read-only commands (`cd`, `ls`, `cat`, `head`, `tail`, `grep`, `wc`, `cut`, `diff`...) can be
 chained directly with `;`, `&&` and `|`. Anything else (`for`/`while` loops, heredocs that write files,
-`sed`, `awk`, `python`, `find`) must go inside ONE `sma-tools shell '...'` call; outside it, it is refused.
-Write several decks at once with one `sma-tools shell` script instead of one file at a time.
-`sma-tools run` cannot run inside `sma-tools shell` (the record is read-only there): one run per call.
+`sed`, `awk`, `python`, `find`, `sort`, `uniq`) must go inside ONE `sma shell '...'` call; outside it, it is
+refused.
+Write several decks at once with one `sma shell` script instead of one file at a time.
+`sma run` cannot run inside `sma shell` (the record is read-only there): one run per call.
 
 Each result shows the hierarchy (`hierarchy`: rows, nnz and nnz/row per level, finest first) and
 `runs/<id>/lib.log`: the library's own output for that run. Raise the library's verbosity in the deck to
 see more there (MueLu `"verbosity": high` prints the level table, smoothers and eigenvalue estimates;
 hypre `PrintLevel`; PETSc `ksp_view`).
-The catalogue (`sma-tools params`) lists everything the installed versions accept: before concluding
+The catalogue (`sma params`) lists everything the installed versions accept: before concluding
 that a feature or option is not available, search it (`--grep`).
 
-If `sma-tools params hypre` says there is no catalogue, or a run reports that a driver cannot start,
-the build is missing or broken: write it in `DONE` and stop (the user runs `sma-tools build`).
+If `sma params hypre` says there is no catalogue, or a run reports that a driver cannot start,
+the build is missing or broken: write it in `DONE` and stop (the user runs `sma build`).
 You cannot change the build recipe. If you think it should change (a variant, a version, a patch),
 write the proposal and its reason in `suggestions.md`: the maintainers implement it for later campaigns.
 
@@ -77,17 +78,17 @@ Keep `reasoning.md` up to date, in this structure:
 4. **Final summary** (when you stop): the best configuration and why it wins, what did not work and
    why, ideas left untried, build suggestions.
 
-Every `sma-tools run` needs `--why`: the hypothesis this configuration tests, in one sentence.
+Every `sma run` needs `--why`: the hypothesis this configuration tests, in one sentence.
 
 ## Stopping
 - The budget is a maximum, not a target. You may stop early when further runs are not expected to
   improve the result: write the reason in a file `DONE` (one paragraph), after the final summary.
 - When the budget is exhausted, write the final summary and stop.
 - You may be relaunched in a new session (with this prompt and your files): then read `reasoning.md`
-  and `sma-tools status` first, and continue where you stopped.
+  and `sma status` first, and continue where you stopped.
 
 ## Rules
-- Benchmark only through `sma-tools run`. Do not run the drivers or the libraries directly.
+- Benchmark only through `sma run`. Do not run the drivers or the libraries directly.
 - Write only inside the campaign directory, and never edit `journal.jsonl`, `campaign.json`, `runs/`
   or `queue/` (they are the record).
 $session_note

@@ -1,6 +1,6 @@
 #!/bin/bash
 # One-GPU job of the tools (library builds, catalogues, the bench worker): runs its arguments.
-# Submitted by sma-tools / sma with --job-name, --output, --time and --exclusive for benchmarks; the
+# Submitted by sma with --job-name, --output, --time and --exclusive for benchmarks; the
 # account comes from SBATCH_ACCOUNT. qos_gpu_h100-dev allows up to 2 h per job (the worker is
 # relaunched on demand). Drivers run as job steps: $SMA_DRIVER_LAUNCHER (env.sh).
 #SBATCH -C h100

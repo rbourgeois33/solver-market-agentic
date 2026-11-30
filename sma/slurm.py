@@ -12,7 +12,9 @@ from pathlib import Path
 
 from . import REPO_DIR, sma_work
 
-TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "PREEMPTED"}
+TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "PREEMPTED", "ENDED"}
+OK = {"COMPLETED"}
+EXIT_MARK = "sma: job exit code "  # last line of every job log (sbatch below): the outcome without sacct
 
 
 def machine_script(kind: str) -> Path:
@@ -34,9 +36,10 @@ def log_dir() -> Path:
 
 def sbatch(kind: str, cmd: list[str], name: str, options: list[str] = (), output: str | None = None) -> str:
     """Submit `cmd` in the machine's <kind> job script; returns the job id."""
+    wrapped = ["bash", "-c", f'"$@"; rc=$?; echo "{EXIT_MARK}$rc"; exit $rc', "sma-job", *cmd]
     out = subprocess.run(
         ["timeout", "100", "sbatch", "--parsable", f"--job-name={name}",
-         f"--output={output or log_dir() / '%x-%j.out'}", *options, str(machine_script(kind)), *cmd],
+         f"--output={output or log_dir() / '%x-%j.out'}", *options, str(machine_script(kind)), *wrapped],
         cwd=REPO_DIR, capture_output=True, text=True)
     if out.returncode != 0:
         raise SystemExit(f"sbatch failed: {out.stderr.strip() or out.stdout.strip()}")
@@ -48,16 +51,39 @@ def log_of(job: str) -> Path:
 
 
 def state(job: str) -> str:
-    out = subprocess.run(["sacct", "-j", job, "-X", "-n", "--format=State"], capture_output=True, text=True).stdout
-    s = out.split()
-    return s[0].rstrip("+") if s else "PENDING"
+    """The job's state: squeue while it is queued or running, then sacct. Without accounting (sacct missing or
+    failing, as on some sites): the exit code the job printed in its log, else ENDED (killed: time limit, scancel,
+    node failure)."""
+    q = subprocess.run(["squeue", "-h", "-j", job, "-o", "%T"], capture_output=True, text=True)
+    if q.returncode == 0 and q.stdout.strip():
+        return q.stdout.split()[0]
+    try:
+        a = subprocess.run(["sacct", "-j", job, "-X", "-n", "--format=State"], capture_output=True, text=True)
+        s = a.stdout.split() if a.returncode == 0 else []
+    except FileNotFoundError:
+        s = []
+    if s:
+        return s[0].rstrip("+")
+    # Not in the queue and no accounting record: just submitted (not listed yet), or ended.
+    if q.returncode == 0 and _young(job):
+        return "PENDING"
+    codes = [l[len(EXIT_MARK):].strip() for l in tail(log_of(job), 5).splitlines() if l.startswith(EXIT_MARK)]
+    return ("COMPLETED" if codes[-1] == "0" else "FAILED") if codes else "ENDED"
+
+
+_SEEN: dict[str, float] = {}
+
+
+def _young(job: str, grace: float = 120.0) -> bool:
+    """True during the first `grace` seconds this process asks about `job` (a new job may not be listed yet)."""
+    return time.time() - _SEEN.setdefault(job, time.time()) < grace
 
 
 def wait(jobs: list[str], poll: float = 30.0) -> dict[str, str]:
     """Wait until every job ends (or one fails: its dependents are cancelled)."""
     while True:
         states = {j: state(j) for j in jobs}
-        if any(s in TERMINAL and s != "COMPLETED" for s in states.values()) or all(s in TERMINAL for s in states.values()):
+        if any(s in TERMINAL - OK for s in states.values()) or all(s in TERMINAL for s in states.values()):
             break
         time.sleep(poll)
     for j, s in states.items():
@@ -80,4 +106,4 @@ def run_and_wait(kind: str, cmd: list[str], name: str, options: list[str] = ()) 
     print(f"job {job} ({name}) submitted; waiting (Ctrl-C does not cancel it). Log: {log_of(job)}", flush=True)
     st = wait([job])[job]
     print(f"job {job}: {st}\n--- end of {log_of(job)} ---\n{tail(log_of(job))}")
-    return 0 if st == "COMPLETED" else 1
+    return 0 if st in OK else 1

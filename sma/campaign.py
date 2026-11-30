@@ -6,7 +6,7 @@
 1. Creates the campaign, or resumes it if DIR/campaign.json exists: the campaign parameters are then
    those of campaign.json, except --budget, which may be changed (e.g. raised to continue).
 2. Writes the agent's prompt (prompts/agent.md, filled in) and its permissions
-   (DIR/.claude/settings.json: sma-tools, read-only commands, Slurm queries (cluster) or nvidia-smi
+   (DIR/.claude/settings.json: sma, read-only commands, Slurm queries (cluster) or nvidia-smi
    (local), reading the campaign / repo docs / installed libraries and sources, writing only in DIR,
    web access to the libraries' documentation sites).
 3. Runs agent sessions until: DONE file written, budget exhausted (+ final summary), 2 consecutive
@@ -34,16 +34,20 @@ import time
 from pathlib import Path
 
 from . import REPO_DIR, slurm, sma_work
-from .campaign_state import CAMPAIGN_ARGS, Campaign, add_campaign_args
+from .campaign_state import Campaign, add_campaign_args, given
 from .worker import control
 
 DOC_DOMAINS = ["hypre.readthedocs.io", "petsc.org", "trilinos.github.io", "docs.trilinos.org",
                "github.com", "raw.githubusercontent.com", "gitlab.com"]
 NO_PROGRESS_SESSIONS = 2
 IDLE_TIMEOUT = control.IDLE_TIMEOUT
-READ_ONLY_CMDS = ["cd", "pwd", "ls", "cat", "head", "tail", "grep", "wc", "echo", "sort", "uniq", "cut", "tr",
+# Claude Code checks shell redirections (> >>) against the Edit rules, but not the output-file ARGUMENTS of a
+# command: `sort -o FILE` and `uniq IN OUT` could overwrite the record. Commands that take one are therefore not
+# here (they work inside `sma shell`, where the record is read-only).
+READ_ONLY_CMDS = ["cd", "pwd", "ls", "cat", "head", "tail", "grep", "wc", "echo", "cut", "tr",
                   "diff", "comm", "column", "nl", "basename", "dirname", "realpath", "stat", "du", "date",
                   "true"]
+AGENT_FORBIDDEN = ("campaign", "dataset", "worker start", "worker stop", "catalog", "build", "prepare")
 
 
 # ------------------------------------------------------------------ permissions
@@ -63,9 +67,9 @@ def settings(cdir: Path, system: Path, mode: str) -> dict:
     a = lambda p: "/" + str(p)  # Claude Code absolute-path rule prefix: //abs/path
     read_roots_ = read_roots(cdir, system)
     # Plain read-only commands, chainable with ; && | (Claude Code checks each part). Loops (for/while)
-    # cannot be allowed by a prefix rule: they go inside `sma-tools shell '...'` (bwrap, writes only in
+    # cannot be allowed by a prefix rule: they go inside `sma shell '...'` (bwrap, writes only in
     # decks/ and work/), as do sed/awk/python/find, which could write anywhere if allowed directly.
-    allow = ["Bash(sma-tools:*)"] + [f"Bash({c}:*)" for c in READ_ONLY_CMDS]
+    allow = ["Bash(sma:*)"] + [f"Bash({c}:*)" for c in READ_ONLY_CMDS]
     allow += ["Bash(squeue:*)", "Bash(sacct:*)"] if mode == "slurm" else ["Bash(nvidia-smi:*)"]
     for r in read_roots_:
         allow.append(f"Read({a(r)})")  # the path itself (e.g. Grep rooted at a directory)
@@ -75,8 +79,7 @@ def settings(cdir: Path, system: Path, mode: str) -> dict:
     allow += [f"WebFetch(domain:{d})" for d in DOC_DOMAINS]
     record = ["journal.jsonl", "campaign.json", "runs/**", "queue/**", "transcripts/**", ".claude/**", "note.md"]
     deny = [f"Edit({a(cdir)}/{r})" for r in record]
-    deny += [f"Bash(sma-tools {c}:*)" for c in ("worker start", "worker stop", "campaign-init", "catalog", "build",
-                                                 "prepare")]
+    deny += [f"Bash(sma {c}:*)" for c in AGENT_FORBIDDEN]
     return {"permissions": {"allow": allow, "deny": deny, "defaultMode": "dontAsk"}}
 
 
@@ -91,7 +94,7 @@ def prompt(c: Campaign, mode: str, session: int) -> str:
     extra = ("| `squeue --me`, `sacct` | the Slurm queue (the worker is a Slurm job) |" if mode == "slurm" else
              "| `nvidia-smi` | the GPU |")
     note = "" if session == 1 else (
-        f"\n**This is session {session}: you were relaunched.** Read `reasoning.md` and `sma-tools status` "
+        f"\n**This is session {session}: you were relaunched.** Read `reasoning.md` and `sma status` "
         "first, then continue. If you were already done, write the final summary and `DONE`.")
     user_note = c.dir / "note.md"  # sma campaign --note
     if user_note.exists() and user_note.read_text().strip():
@@ -217,27 +220,32 @@ def main(argv=None) -> int:
     ap.add_argument("--note", help="text added to the agent's prompt in every session (e.g. a target to beat); "
                                    "saved in DIR/note.md, so a resume keeps it")
     ap.add_argument("--max-sessions", type=int, default=20, help="max agent sessions (default 20)")
+    ap.add_argument("--no-agent", action="store_true",
+                    help="only create the campaign (or update its budget) and exit: run decks by hand with "
+                         "`sma worker start` and `sma run`")
     a = ap.parse_args(argv)
 
     cdir = Path(a.dir).resolve()
-    if a.mode == "slurm":
+    if a.mode == "slurm" and not a.no_agent:
         slurm.machine_script("gpu")  # fails early without a machine profile
     if not (cdir / "campaign.json").exists():
         Campaign.init(cdir, a)
     else:  # resume: campaign.json holds the parameters
         p = json.loads((cdir / "campaign.json").read_text())
-        ignored = [f"--{k.replace('_', '-')}" for k in CAMPAIGN_ARGS if k not in ("budget", "system")
-                   and getattr(a, k) != ap.get_default(k)]
+        ignored = [o for o in given(a) if o not in ("--budget", "--system")]
         if a.system and Path(a.system).resolve() != Path(p["system"]):
             ignored.append("--system")
         if ignored:
             print(f"resuming {cdir}: {', '.join(ignored)} ignored (parameters fixed in campaign.json)")
-        if a.budget != ap.get_default("budget") and a.budget != p["budget"]:
+        if a.budget is not None and a.budget != p["budget"]:
             print(f"budget changed: {p['budget']} -> {a.budget}")
             p["budget_history"] = p.get("budget_history", []) + [{"time": time.time(), "from": p["budget"]}]
             p["budget"] = a.budget
             (cdir / "campaign.json").write_text(json.dumps(p, indent=2) + "\n")
     c = Campaign(cdir)
+    if a.no_agent:
+        print(f"campaign ready: {cdir} (budget {c.params['budget']}, used {c.used()})")
+        return 0
     if a.note is not None:
         (cdir / "note.md").write_text(a.note.strip() + "\n")
     system = Path(c.params["system"])
@@ -274,6 +282,9 @@ def main(argv=None) -> int:
     keeper.start()
     log(f"campaign {cdir}: agent {a.agent} model {a.model} mode {a.mode} budget {c.params['budget']}, "
         f"used {c.used()}")
+    if a.agent != "claude":
+        log("WARNING: the agent's permissions (.claude/settings.json: read-only record, allowed commands) are "
+            "Claude Code settings; a cmd: agent runs with your full user rights and could edit the record")
     try:
         for n in range(first, first + a.max_sessions):
             if (cdir / "DONE").exists():

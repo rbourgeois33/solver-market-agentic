@@ -1,4 +1,20 @@
-"""sma-tools: the toolbox of the agent, also usable by hand (README, "Running a campaign by hand")."""
+"""sma: the single command of solver-market-agentic (`sma-tools` is an alias kept for old campaigns).
+
+For people:
+  campaign DIR         run an agent on a tuning campaign (--no-agent: only create it, to run decks by hand)
+  dataset COMMAND      the public dataset: pull, get, add-matrix, add-campaign, build, publish
+  prepare MATRIX       matrix file -> system directory (binary CSR + analysis)
+  build                build the libraries, the drivers and the parameter catalogues on this machine
+  worker ACTION        start / stop / status of the GPU worker of a campaign
+The toolbox (what the agent uses; you can use it by hand too):
+  run DECK --why ...   benchmark one deck (1 unit of budget)
+  status, report       budget and best so far / chart + ranked table
+  params LIB           every parameter LIB accepts; --gpu: the GPU rules
+  gpu-check DECK       GPU status of every value of a deck (no run)
+  split-stats SYSTEM   exact statistics of a split into contiguous row blocks
+  shell 'SCRIPT'       a shell script confined to the campaign's decks/ and work/
+Every command has --help.
+"""
 import argparse
 import json
 import os
@@ -15,7 +31,9 @@ def cmd_prepare(a):
         print(summary(r["analysis"]))
         print(f"system ready: {Path(a.out).resolve()}")
         return 0
-    cmd = ["sma-tools", "prepare", str(Path(a.matrix).resolve()), "--out", str(Path(a.out).resolve()),
+    from .convert import SYNTHETIC
+    matrix = a.matrix if SYNTHETIC.match(a.matrix) else str(Path(a.matrix).resolve())
+    cmd = ["sma", "prepare", matrix, "--out", str(Path(a.out).resolve()),
            "--rhs", a.rhs if a.rhs in ("ones", "zeros") else str(Path(a.rhs).resolve()), "--mode", "local",
            *(["--eigs"] if a.eigs else []), *(["--force"] if a.force else [])]
     return slurm.run_and_wait("cpu", cmd, f"sma-prepare-{Path(a.out).name}")
@@ -44,11 +62,6 @@ def _campaign(a):
     if not c:
         raise SystemExit("--campaign DIR (or export SMA_CAMPAIGN=DIR) is required")
     return Campaign(c)
-
-
-def cmd_campaign_init(a):
-    from .campaign_state import Campaign
-    print(f"campaign ready: {Campaign.init(a.dir, a).dir}")
 
 
 def cmd_run(a):
@@ -124,14 +137,25 @@ def cmd_gpu_check(a):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["campaign"]:  # these two have their own parsers
+        from .campaign import main as run
+        return run(argv[1:])
+    if argv[:1] == ["dataset"]:
+        from .dataset_cli import main as run
+        return run(argv[1:])
     from .deck import LIBS
-    p = argparse.ArgumentParser(prog="sma-tools", description=__doc__)
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p = argparse.ArgumentParser(prog="sma", description=__doc__, usage="sma COMMAND [options]",
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND", help=argparse.SUPPRESS)
+    sub.add_parser("campaign", add_help=False)  # dispatched above; listed for the usage error message
+    sub.add_parser("dataset", add_help=False)
     mode = dict(choices=["slurm", "local"], default="slurm",
                 help="slurm: in a Slurm job, waiting for it (default); local: on this machine")
 
     s = sub.add_parser("prepare", help="matrix file -> system directory (binary CSR + analysis), in a CPU job")
-    s.add_argument("matrix", help="MatrixMarket (.mtx), PETSc binary or .csr")
+    s.add_argument("matrix", help="MatrixMarket (.mtx), PETSc binary or .csr; or a built-in test matrix: "
+                                  "poisson2d:N, poisson3d:N")
     s.add_argument("--out", required=True, help="system directory to write")
     s.add_argument("--rhs", default="ones", help="ones (default) | zeros | file (.mtx, PETSc binary, .vec)")
     s.add_argument("--eigs", action="store_true", help="also Lanczos eigenvalue estimates (slower)")
@@ -145,12 +169,6 @@ def main(argv=None):
     g.add_argument("--at", help="first row of each block after the first, e.g. 9000 or 9000,10500")
     g.add_argument("--deck", help="a deck with split: (its names are used)")
     s.set_defaults(func=cmd_split_stats)
-
-    from .campaign_state import add_campaign_args
-    s = sub.add_parser("campaign-init", help="create a campaign directory (without an agent)")
-    s.add_argument("dir")
-    add_campaign_args(s)
-    s.set_defaults(func=cmd_campaign_init)
 
     s = sub.add_parser("run", help="benchmark ONE deck (uses 1 unit of budget)")
     s.add_argument("deck")
@@ -171,7 +189,7 @@ def main(argv=None):
     s.add_argument("--mode", **mode)
     s.add_argument("--drivers", action="store_true", help="rebuild only the drivers")
     s.add_argument("--rebuild", action="store_true", help="uninstall the GPU stack first (needs SMA_ALLOW_REBUILD=1)")
-    s.add_argument("--step", choices=["concretize", "install", "drivers"], help=argparse.SUPPRESS)  # inside the jobs
+    s.add_argument("--step", choices=["concretize", "install", "drivers", "stack"], help=argparse.SUPPRESS)  # inside the jobs
     s.set_defaults(func=cmd_build)
 
     s = sub.add_parser("catalog", help="build the parameter catalogues from the installed libraries (GPU node)")

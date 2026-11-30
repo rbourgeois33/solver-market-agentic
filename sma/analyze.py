@@ -277,11 +277,11 @@ def zoom(A: sp.csr_matrix, f: dict, s: int, w: int = _ZOOM) -> list[list]:
 def blocks(A: sp.csr_matrix) -> dict:
     """Fields numbered one after the other (contiguous row blocks). Both detectors are reported; their
     change points are APPROXIMATE (rows at a field edge can look like the other field): the zoom around
-    each candidate and `sma-tools split-stats` let the agent pin and check the exact split.
+    each candidate and `sma split-stats` let the agent pin and check the exact split.
     - nnz_per_row: change points of nnz/row (fields with different stencils);
     - multi_feature: change points of nnz/row, log10|diag| and relative row sum, merged.
     Coupling between the blocks (cross entries, relative Frobenius norm) is information, not a filter:
-    strongly coupled fields (e.g. P0/P1 pressure) are still fields."""
+    strongly coupled fields (e.g. two discretisations of the same unknown) are still fields."""
     n = A.shape[0]
     min_rows = max(1, int(_BLOCK_MIN_FRAC * n))
     f = row_features(A)
@@ -308,7 +308,7 @@ def blocks(A: sp.csr_matrix) -> dict:
 
     out = {"note": "fields numbered one after the other = contiguous row blocks [start, end), generic names "
                    "b0, b1, ...; change points are approximate: read the zoom around each candidate to find "
-                   "the exact first row of the next field, check a split with `sma-tools split-stats`, then "
+                   "the exact first row of the next field, check a split with `sma split-stats`, then "
                    "use it in a deck: `split: {name: [start, end], ...}` (names are yours), see docs/decks.md",
            "candidate_splits": cands, "detectors": {}}
     pat = [x["row"] for x in seg["nnz_per_row"]]
@@ -392,7 +392,7 @@ def hints(r: dict) -> list[str]:
                      f"{dd['cross_fraction_of_offdiag']:.1%} of the off-diagonal entries couple blocks "
                      "-> block preconditioning (split: + PETSc fieldsplit / hypre blocks: / MueLu Teko) "
                      "is an option, as is monolithic AMG; the boundary is approximate (see blocks.candidate_splits"
-                     " zoom, sma-tools split-stats)")
+                     " zoom, sma split-stats)")
     ratio = dg.get("diag_ratio_max_min")
     if ratio and ratio > 1e6:
         h.append(f"diagonal varies by {ratio:.1e}: strong coefficient jumps/anisotropy -> strength "
