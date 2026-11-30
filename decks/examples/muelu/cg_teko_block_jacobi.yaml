@@ -4,6 +4,7 @@ comment: >
   MIS2 aggregation needs "aggregation: symmetrize graph after dropping" (MueLu 17.3 refuses it otherwise).
 lib: muelu
 solver: Pseudoblock CG
+solver_params: {Maximum Iterations: 1000}
 split: {b0: [0, 1000], b1: [1000, 1500]}
 precond_params:
   Inverse Type: BJ

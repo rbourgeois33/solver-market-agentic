@@ -3,6 +3,7 @@ comment: >
   Set split: to the system's blocks (analysis.json blocks).
 lib: petsc
 solver: cg
+solver_params: {ksp_max_it: 1000, ksp_norm_type: unpreconditioned}
 split: {b0: [0, 1000], b1: [1000, 1500]}
 precond_params:
   pc_type: fieldsplit

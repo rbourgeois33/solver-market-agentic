@@ -3,6 +3,7 @@ comment: >
   Set split: to the system's blocks (analysis.json blocks).
 lib: hypre
 solver: pcg
+solver_params: {MaxIter: 1000, TwoNorm: 1}
 split: {b0: [0, 1000], b1: [1000, 1500]}
 blocks:
   b0: {precond_params: {CoarsenType: 8, InterpType: 6, RelaxType: 18}}
