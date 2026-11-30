@@ -30,17 +30,19 @@ def add_campaign_args(p) -> None:
     """The campaign parameters (fixed at creation, except the budget), for `sma campaign`. Every default is
     None here, so that a resume knows which options were given (DEFAULTS fills the rest at creation)."""
     p.add_argument("--system", help="system directory (A.csr, b.vec, analysis.json); required for a new campaign")
-    p.add_argument("--budget", type=int, help="max number of configurations (default 100); on a resume, the new budget")
-    p.add_argument("--tol", type=float, help="target TRUE relative residual (default 1e-8)")
+    D = DEFAULTS
+    p.add_argument("--budget", type=int,
+                   help=f"max number of configurations; on a resume, the new budget (default: {D['budget']})")
+    p.add_argument("--tol", type=float, help=f"target TRUE relative residual (default: {D['tol']:g})")
     p.add_argument("--solves-per-setup", type=int,
-                   help="k: cost = (t_setup + k t_solve) / k; 0 = solve time only (default)")
-    p.add_argument("--libs", help="allowed libraries (default: all)")
-    p.add_argument("--krylov", help="allowed Krylov families: cg (symmetric methods), gmres, bicgstab (default: all)")
-    p.add_argument("--amg", help="allowed AMG families: classical (C/F splitting), aggregation (default: both)")
-    p.add_argument("--mem-limit-gb", type=float, help="GPU memory limit (default: GPU capacity)")
+                   help=f"k: cost = (t_setup + k t_solve) / k; 0 = solve time only (default: {D['solves_per_setup']})")
+    p.add_argument("--libs", help=f"allowed libraries (default: {D['libs']})")
+    p.add_argument("--krylov", help=f"allowed Krylov families; cg = methods for symmetric matrices (default: {D['krylov']})")
+    p.add_argument("--amg", help=f"allowed AMG families; classical = C/F splitting (default: {D['amg']})")
+    p.add_argument("--mem-limit-gb", type=float, help="GPU memory limit (default: the GPU capacity)")
     p.add_argument("--setup-repeats", type=int, help="timed setups per configuration (default: 1 if k = 0, else 5)")
-    p.add_argument("--solve-repeats", type=int, help="timed solves on the last setup (default 10)")
-    p.add_argument("--warmup", type=int, help="untimed setup + solve before timing (default 1)")
+    p.add_argument("--solve-repeats", type=int, help=f"timed solves on the last setup (default: {D['solve_repeats']})")
+    p.add_argument("--warmup", type=int, help=f"untimed setup + solve before timing (default: {D['warmup']})")
 
 
 CAMPAIGN_ARGS = ("system", *DEFAULTS)

@@ -1,8 +1,21 @@
 """solver-market-agentic toolbox."""
+import argparse
 import os
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent.parent
+
+
+class HelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """--help of every sma command: each option's default is shown as "(default: X)", unless its help text
+    already states one (defaults computed at run time, e.g. "default: GPU capacity")."""
+
+    def _get_help_string(self, action):
+        h, d = action.help or "", action.default
+        if not action.option_strings or "default" in h or d in (None, False, "", argparse.SUPPRESS):
+            return h
+        d = ",".join(map(str, d)) if isinstance(d, (list, tuple)) else d
+        return f"{h} (default: {str(d).replace('%', '%%')})"
 
 
 def sma_work() -> Path:

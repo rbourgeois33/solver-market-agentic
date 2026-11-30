@@ -91,7 +91,8 @@ def step(name: str, rebuild: bool) -> int:
     raise SystemExit(f"unknown step {name}")
 
 
-def build(mode: str, rebuild: bool, only: str | None = None, drivers: bool = False) -> int:
+def build(mode: str, rebuild: bool, only: str | None = None, drivers: bool = False, on: str = "cpu",
+          options: list[str] = ()) -> int:
     if rebuild and os.environ.get("SMA_ALLOW_REBUILD") != "1":
         raise SystemExit("--rebuild uninstalls the GPU stack (~1 h): set SMA_ALLOW_REBUILD=1 to confirm")
     if not shutil.which("spack"):
@@ -107,7 +108,7 @@ def build(mode: str, rebuild: bool, only: str | None = None, drivers: bool = Fal
         _log(("OK" if rc == 0 else "FAILED") + f" (local: {', '.join(steps)})")
         return rc
     if drivers:
-        rc = slurm.run_and_wait("cpu", ["sma", "build", "--step", "drivers"], "sma-drivers")
+        rc = slurm.run_and_wait(on, ["sma", "build", "--step", "drivers"], "sma-drivers", options)
         _log(("OK" if rc == 0 else "FAILED") + " (drivers)")
         return rc
     j1 = slurm.sbatch("cpu", ["sma", "build", "--step", "concretize"], "sma-concretize")

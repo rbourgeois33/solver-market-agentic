@@ -51,7 +51,7 @@ What this example does not show: how the agent compares with library defaults or
 git clone git@github.com:rbourgeois33/solver-market-agentic.git && cd solver-market-agentic
 export SMA_WORK=/a/large/directory/sma-work     # everything the tools generate goes here
 git clone --depth 1 -b v1.2.2 https://github.com/spack/spack $SMA_WORK/spack
-export SBATCH_ACCOUNT=<your Slurm account>       # if your site needs one
+export SBATCH_ACCOUNT=<your Slurm account>       # if you have several (Slurm reads it from the environment)
 source machines/jean-zay/env.sh                  # your machine's profile: see "Another machine"
 sma build                                        # about 1-2 h
 ```
@@ -78,13 +78,18 @@ sma campaign $SMA_WORK/campaigns/poisson64 --system $SMA_WORK/data/poisson64 --b
 ```
 
 `sma prepare` converts the matrix to a binary format and analyses it (symmetry, signs, row sums, block
-structure); it runs in a CPU job (`--mode local` runs it here, fine for small matrices). The right-hand side
-is all ones unless you give `--rhs FILE`.
+structure). The right-hand side is all ones unless you give `--rhs FILE`. The system is written to the
+`--out` directory, which is what you pass to `sma campaign --system`.
+
+Where it runs: by default in a CPU job (the machine's `cpu.slurm`) and waits for it. `--on gpu` uses a GPU job
+instead (`gpu.slurm`: one GPU, shared node), e.g. when the CPU partition is busy; `--partition NAME`
+overrides the partition of that job script; `--mode local` runs it here (fine for small matrices). The same
+options exist for `sma build --drivers` and `sma dataset add-matrix`.
 
 `sma campaign` starts the agent, starts a GPU worker job when the agent submits its first configuration,
 relaunches the agent if a session ends early, stops the worker at the end and writes the final report.
 
-Main options (all of them: `sma campaign --help`):
+Main options (all of them, with their defaults: `sma campaign --help`):
 
 | option | default | meaning |
 |---|---|---|
@@ -99,6 +104,18 @@ Main options (all of them: `sma campaign --help`):
 | `--no-exclusive` | exclusive node | share the GPU node: cheaper, noisier timings |
 
 ### Follow, stop, resume
+
+While a session runs, `sma campaign` keeps one status line up to date in the terminal, e.g.
+
+```
+session 1 | agent thinking 2m10s | runs 4/100, best 12.31 ms
+session 1 | agent running Bash: Read diagnostic log 4s | runs 4/100, best 12.31 ms
+session 1 | waiting on run d05.yaml: worker job queued 1m30s | runs 4/100, best 12.31 ms
+session 1 | waiting on run d05.yaml: running on the GPU (jzxh014) 40s | runs 4/100, best 12.31 ms
+```
+
+`orchestrator.log` gets the same story without the live updates: before each run, how long the agent worked
+since the previous one, then each phase of the run. From another terminal:
 
 ```bash
 C=$SMA_WORK/campaigns/poisson64
@@ -259,7 +276,9 @@ Nothing else in the repository depends on the machine or the user. Slurm account
 | `no catalogue for ...` | `sma build` |
 | a run says a driver cannot start | read `$C/queue/drivers/<lib>.stderr.log`; rebuild the drivers: `sma build --drivers` |
 | the campaign waits before the first run | the worker job is queued: `squeue --me` (the REASON column says why) |
-| `sbatch failed: ... account` | `export SBATCH_ACCOUNT=<your account>` |
+| `sbatch failed: ... account` | you have several Slurm accounts: `export SBATCH_ACCOUNT=<your account>` (or put it in your machine's `env.sh`) |
+| a job waits for a busy CPU partition | `--on gpu` (shared GPU node) or `--partition NAME`, on `prepare`, `build --drivers`, `dataset add-matrix` |
+| the campaign seems stuck | the status line says whether the agent is thinking, using a tool, or waiting on a run (and whether the worker job is queued); details in `transcripts/session-NN.jsonl` |
 | a deck is "refused (not charged)" | `sma gpu-check DECK` says which value and why |
 | `--campaign DIR (or export SMA_CAMPAIGN=DIR) is required` | add `--campaign $C` or `export SMA_CAMPAIGN=$C` |
 
@@ -274,6 +293,7 @@ sma/             Python package
   gpu.py, gpu_support.yaml  GPU-only rules                convert.py, csr_io.py  matrix files -> binary CSR
   analyze.py       matrix properties, blocks, hints       catalog.py, srcscan.py parameter catalogues
   report.py        chart + table                          dataset.py, dataset_cli.py  the public dataset
+  status.py        the live status line of sma campaign
   build.py, spackenv.py, slurm.py  build, jobs            worker/      dispatcher (GPU node) + start/stop/status
 drivers/         C++ benchmark servers: common/ (CSR reader, timers, memory sampler, true residual, JSON),
                  hypre/, petsc/, muelu/ (built by drivers/build.sh)

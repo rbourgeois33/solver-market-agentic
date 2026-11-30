@@ -19,7 +19,9 @@ import os
 import sys
 from pathlib import Path
 
-from . import slurm, sma_work
+from functools import partial
+
+from . import HelpFormatter, slurm, sma_work
 from . import dataset as D
 
 
@@ -29,9 +31,9 @@ def main(argv=None) -> int:
     repo = argparse.ArgumentParser(add_help=False)
     repo.add_argument("--repo", default=os.environ.get("SMA_HF_REPO", D.DEFAULT_REPO),
                       help=f"Hugging Face dataset OWNER/NAME (default $SMA_HF_REPO, else {D.DEFAULT_REPO})")
-    p = argparse.ArgumentParser(prog="sma dataset", description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(prog="sma dataset", description=__doc__, formatter_class=HelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser = partial(sub.add_parser, formatter_class=HelpFormatter)
     sub.add_parser("pull", parents=[common, repo], help="download the tables, card and matrix info")
     s = sub.add_parser("get", parents=[common, repo], help="download one matrix as a system directory")
     s.add_argument("name")
@@ -41,9 +43,10 @@ def main(argv=None) -> int:
     s.add_argument("--name", required=True, help="dataset name of the matrix (your choice, unique)")
     s.add_argument("--origin", required=True, help="where it comes from: application, case, discretization...")
     s.add_argument("--blocks", default="", help="unknown blocks in row order, e.g. 'u: rows 0-999; p: rows 1000-1499'")
-    s.add_argument("--rhs", default="ones", help="ones | zeros | rhs file (default ones)")
+    s.add_argument("--rhs", default="ones", help="ones | zeros | rhs file")
     s.add_argument("--mode", choices=["slurm", "local"], default="slurm",
-                   help="slurm: in a CPU job, waiting for it (default); local: here")
+                   help="slurm: in a Slurm job, waiting for it; local: here")
+    slurm.add_job_args(s, "the conversion + analysis job")
     s = sub.add_parser("refresh-matrix", parents=[common], help="rewrite a matrix's info from its analysis.json")
     s.add_argument("name")
     s.add_argument("--system", default=None, help="system dir (default $SMA_WORK/data/NAME)")
@@ -66,7 +69,7 @@ def main(argv=None) -> int:
             return 0
         cmd = ["sma", "dataset", "add-matrix", f, "--name", a.name, "--origin", a.origin, "--rhs", a.rhs,
                "--blocks", a.blocks, "--dir", ds, "--mode", "local"]
-        return slurm.run_and_wait("cpu", cmd, f"sma-matrix-{a.name}")
+        return slurm.run_and_wait(a.on, cmd, f"sma-matrix-{a.name}", slurm.job_options(a))
     elif a.cmd == "refresh-matrix":
         print("refreshed:", D.add_matrix(a.system or str(sma_work() / "data" / a.name), ds, a.name, refresh=True))
     elif a.cmd == "add-campaign":

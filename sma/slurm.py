@@ -42,7 +42,11 @@ def sbatch(kind: str, cmd: list[str], name: str, options: list[str] = (), output
          f"--output={output or log_dir() / '%x-%j.out'}", *options, str(machine_script(kind)), *wrapped],
         cwd=REPO_DIR, capture_output=True, text=True)
     if out.returncode != 0:
-        raise SystemExit(f"sbatch failed: {out.stderr.strip() or out.stdout.strip()}")
+        msg = out.stderr.strip() or out.stdout.strip()
+        if "account" in msg.lower():
+            msg += ("\n\nSet the Slurm account to use (Slurm reads it from the environment), e.g.\n"
+                    "  export SBATCH_ACCOUNT=<account>      # in this shell, or in machines/<machine>/env.sh")
+        raise SystemExit(f"sbatch failed: {msg}")
     return out.stdout.strip().split(";")[0]
 
 
@@ -98,6 +102,18 @@ def tail(path: Path, n: int = 25) -> str:
         return "\n".join(path.read_text(errors="replace").splitlines()[-n:])
     except OSError:
         return f"(no log {path})"
+
+
+def add_job_args(p, what: str = "the job") -> None:
+    """--on cpu|gpu and --partition: where a command's Slurm job runs."""
+    p.add_argument("--on", choices=["cpu", "gpu"], default="cpu",
+                   help=f"where {what} runs in mode slurm: cpu = the machine's cpu.slurm, gpu = its gpu.slurm "
+                        "(one GPU, shared node), e.g. when the CPU partition is busy")
+    p.add_argument("--partition", help="override the partition of that job script (sbatch --partition)")
+
+
+def job_options(a) -> list[str]:
+    return [f"--partition={a.partition}"] if getattr(a, "partition", None) else []
 
 
 def run_and_wait(kind: str, cmd: list[str], name: str, options: list[str] = ()) -> int:

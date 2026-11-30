@@ -33,8 +33,9 @@ import threading
 import time
 from pathlib import Path
 
-from . import REPO_DIR, slurm, sma_work
+from . import REPO_DIR, HelpFormatter, slurm, sma_work
 from .campaign_state import Campaign, add_campaign_args, given
+from .status import StatusLine
 from .worker import control
 
 DOC_DOMAINS = ["hypre.readthedocs.io", "petsc.org", "trilinos.github.io", "docs.trilinos.org",
@@ -204,22 +205,21 @@ def finalize(c: Campaign, end_reason: str, sessions: list[dict], log) -> None:
 
 # ------------------------------------------------------------------ main loop
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="sma campaign", description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(prog="sma campaign", description=__doc__, formatter_class=HelpFormatter)
     ap.add_argument("dir", help="campaign directory (created, or resumed if it holds campaign.json)")
     add_campaign_args(ap)
-    ap.add_argument("--agent", default="claude", help="claude (Claude Code CLI, default) | cmd:TEMPLATE")
+    ap.add_argument("--agent", default="claude", help="claude (Claude Code CLI) | cmd:TEMPLATE")
     ap.add_argument("--model", default=None, help="model passed to the agent (default: the agent's default)")
     ap.add_argument("--mode", choices=["slurm", "local"], default="slurm",
-                    help="slurm: the GPU worker is a Slurm job (default); local: a process on this machine")
+                    help="slurm: the GPU worker is a Slurm job; local: a process on this machine")
     ap.add_argument("--no-exclusive", action="store_true",
                     help="worker on a shared GPU node: cheaper, noisier timings (tests)")
-    ap.add_argument("--worker-time", default="02:00:00", help="Slurm time limit of each worker job (default 2 h)")
+    ap.add_argument("--worker-time", default="02:00:00", help="Slurm time limit of each worker job")
     ap.add_argument("--idle-timeout", type=int, default=IDLE_TIMEOUT,
-                    help=f"the worker exits after this many idle seconds (default {IDLE_TIMEOUT})")
+                    help="the worker exits after this many idle seconds")
     ap.add_argument("--note", help="text added to the agent's prompt in every session (e.g. a target to beat); "
                                    "saved in DIR/note.md, so a resume keeps it")
-    ap.add_argument("--max-sessions", type=int, default=20, help="max agent sessions (default 20)")
+    ap.add_argument("--max-sessions", type=int, default=20, help="max agent sessions")
     ap.add_argument("--no-agent", action="store_true",
                     help="only create the campaign (or update its budget) and exit: run decks by hand with "
                          "`sma worker start` and `sma run`")
@@ -257,8 +257,11 @@ def main(argv=None) -> int:
     tdir.mkdir(exist_ok=True)
     olog = open(cdir / "orchestrator.log", "a")
 
+    status = StatusLine(c, olog)
+
     def log(msg):
         line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+        status.clear()  # the live status line is redrawn at its next refresh
         print(line, flush=True)
         olog.write(line + "\n")
         olog.flush()
@@ -280,6 +283,7 @@ def main(argv=None) -> int:
     (cdir / "queue").mkdir(exist_ok=True)
     (cdir / "queue" / "ORCHESTRATED").touch()
     keeper.start()
+    status.start()
     log(f"campaign {cdir}: agent {a.agent} model {a.model} mode {a.mode} budget {c.params['budget']}, "
         f"used {c.used()}")
     if a.agent != "claude":
@@ -304,7 +308,10 @@ def main(argv=None) -> int:
                 p = subprocess.Popen(agent_cmd(a.agent, a.model, pfile, sfile, cdir, add_dirs(cdir, system)), cwd=cdir, env=env,
                                      stdout=out, stderr=err, stdin=subprocess.DEVNULL, start_new_session=True)
                 agent_proc[:] = [p]
+                if a.agent == "claude":  # the status reads Claude Code's transcript
+                    status.start_session(n, tdir / f"session-{n:02d}.jsonl")
                 s["rc"] = p.wait()
+                status.end_session()
                 agent_proc.clear()
             s["end"], s["new_runs"] = time.time(), c.used() - before
             sessions.append(s)
@@ -336,6 +343,8 @@ def main(argv=None) -> int:
                 except Exception:
                     pass
         keeper.stop_evt.set()
+        status.stop_evt.set()
+        status.end_session()
         (cdir / "queue" / "ORCHESTRATED").unlink(missing_ok=True)
         try:
             log(f"worker stop: {control.stop(cdir)}")

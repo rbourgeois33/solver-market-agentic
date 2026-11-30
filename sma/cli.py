@@ -36,7 +36,7 @@ def cmd_prepare(a):
     cmd = ["sma", "prepare", matrix, "--out", str(Path(a.out).resolve()),
            "--rhs", a.rhs if a.rhs in ("ones", "zeros") else str(Path(a.rhs).resolve()), "--mode", "local",
            *(["--eigs"] if a.eigs else []), *(["--force"] if a.force else [])]
-    return slurm.run_and_wait("cpu", cmd, f"sma-prepare-{Path(a.out).name}")
+    return slurm.run_and_wait(a.on, cmd, f"sma-prepare-{Path(a.out).name}", slurm.job_options(a))
 
 
 def cmd_split_stats(a):
@@ -103,8 +103,12 @@ def cmd_report(a):
 
 
 def cmd_build(a):
+    from . import slurm
     from .build import build
-    return build(a.mode, a.rebuild, a.step, a.drivers)
+    if (a.on != "cpu" or a.partition) and not a.drivers:
+        raise SystemExit("--on / --partition apply to `sma build --drivers` only (a full build needs a CPU job with "
+                         "internet access, then a GPU job)")
+    return build(a.mode, a.rebuild, a.step, a.drivers, a.on, slurm.job_options(a))
 
 
 def cmd_catalog(a):
@@ -144,23 +148,28 @@ def main(argv=None):
     if argv[:1] == ["dataset"]:
         from .dataset_cli import main as run
         return run(argv[1:])
+    from . import slurm
     from .deck import LIBS
+    from functools import partial
+    from . import HelpFormatter
     p = argparse.ArgumentParser(prog="sma", description=__doc__, usage="sma COMMAND [options]",
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+                                formatter_class=HelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND", help=argparse.SUPPRESS)
+    sub.add_parser = partial(sub.add_parser, formatter_class=HelpFormatter)
     sub.add_parser("campaign", add_help=False)  # dispatched above; listed for the usage error message
     sub.add_parser("dataset", add_help=False)
     mode = dict(choices=["slurm", "local"], default="slurm",
-                help="slurm: in a Slurm job, waiting for it (default); local: on this machine")
+                help="slurm: in a Slurm job, waiting for it; local: on this machine")
 
     s = sub.add_parser("prepare", help="matrix file -> system directory (binary CSR + analysis), in a CPU job")
     s.add_argument("matrix", help="MatrixMarket (.mtx), PETSc binary or .csr; or a built-in test matrix: "
                                   "poisson2d:N, poisson3d:N")
     s.add_argument("--out", required=True, help="system directory to write")
-    s.add_argument("--rhs", default="ones", help="ones (default) | zeros | file (.mtx, PETSc binary, .vec)")
+    s.add_argument("--rhs", default="ones", help="ones | zeros | file (.mtx, PETSc binary, .vec)")
     s.add_argument("--eigs", action="store_true", help="also Lanczos eigenvalue estimates (slower)")
     s.add_argument("--force", action="store_true", help="redo even if the directory holds this system")
     s.add_argument("--mode", **mode)
+    slurm.add_job_args(s, "the conversion + analysis job")
     s.set_defaults(func=cmd_prepare)
 
     s = sub.add_parser("split-stats", help="exact per-block statistics of a split (contiguous row blocks)")
@@ -174,7 +183,7 @@ def main(argv=None):
     s.add_argument("deck")
     s.add_argument("--why", required=True, help="hypothesis this configuration tests")
     s.add_argument("--campaign")
-    s.add_argument("--timeout", type=float, default=900, help="seconds for the run once started (default 900)")
+    s.add_argument("--timeout", type=float, default=900, help="seconds for the run once started")
     s.set_defaults(func=cmd_run)
 
     s = sub.add_parser("status", help="budget and best configuration so far")
@@ -188,6 +197,7 @@ def main(argv=None):
     s = sub.add_parser("build", help="build libraries (spack, cache reuse) + drivers + catalogues on this machine")
     s.add_argument("--mode", **mode)
     s.add_argument("--drivers", action="store_true", help="rebuild only the drivers")
+    slurm.add_job_args(s, "the driver build job (with --drivers)")
     s.add_argument("--rebuild", action="store_true", help="uninstall the GPU stack first (needs SMA_ALLOW_REBUILD=1)")
     s.add_argument("--step", choices=["concretize", "install", "drivers", "stack"], help=argparse.SUPPRESS)  # inside the jobs
     s.set_defaults(func=cmd_build)
@@ -227,10 +237,11 @@ def main(argv=None):
     s = sub.add_parser("worker", help="start/stop/status of the GPU bench worker")
     s.add_argument("action", choices=["start", "stop", "status"])
     s.add_argument("--campaign")
-    s.add_argument("--mode", choices=["slurm", "local"], default="slurm")
-    s.add_argument("--time", default="02:00:00", help="Slurm time limit (default 2 h)")
+    s.add_argument("--mode", choices=["slurm", "local"], default="slurm",
+                   help="slurm: a Slurm job; local: a process on this machine")
+    s.add_argument("--time", default="02:00:00", help="Slurm time limit")
     s.add_argument("--idle-timeout", type=int, default=IDLE_TIMEOUT,
-                   help=f"exit after this many idle seconds (default {IDLE_TIMEOUT})")
+                   help="exit after this many idle seconds")
     s.add_argument("--no-exclusive", action="store_true",
                    help="share the node (cheaper, noisier; benchmarks are exclusive by default)")
     s.set_defaults(func=cmd_worker)
