@@ -216,7 +216,7 @@ def _enrich_trilinos(d: dict) -> None:
     d["enriched"] = True
 
 
-OPT = re.compile(r"^\s*-(s\d+_)(\S+) <(.*?)>: (.*)$")
+OPT = re.compile(r"^\s*-(s\d+_)(\S+?):? <(.*?)>:? (.*)$")  # -name <v>: doc / -name: <v>: doc / -name: <v> doc (enums, bools)
 
 
 def _norm(name: str) -> str:
