@@ -257,6 +257,15 @@ def short(entry: dict, campaign: Campaign) -> dict:
     if rows and len(rows) == len(nnz):  # finest first
         out["hierarchy"] = [f"L{i}: {int(n):,} rows, {int(z):,} nnz, {z / n:.1f}/row" if n else f"L{i}: 0 rows"
                             for i, (n, z) in enumerate(zip(rows, nnz))]
+    if r.get("blocks"):  # split: one sub-preconditioner per block
+        if out.get("levels", 0) < 0:
+            del out["levels"]
+        out["blocks"] = [{"name": b["name"], "rows": b["rows"], "precond": b.get("precond"),
+                          **({"levels": b["levels"], "operator_complexity": b.get("operator_complexity"),
+                              "hierarchy": [f"L{i}: {int(n):,} rows, {int(z):,} nnz" for i, (n, z) in
+                                            enumerate(zip(b.get("level_rows") or [], b.get("level_nnz") or []))]}
+                             if b.get("levels", -1) > 0 else {"levels": "not reported by the library"})}
+                         for b in r["blocks"]]
     out["lib_log"] = f"runs/{entry['id']}/lib.log (library output; raise the library's verbosity in the deck for more)"
     err = out.get("error")
     if err and len(err) > 1200:  # e.g. MueLu dumps all valid parameters; full text stays in result.json

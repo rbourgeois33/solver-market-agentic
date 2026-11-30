@@ -143,6 +143,8 @@ struct PetscDriver {
       ck(KSPSetUp(ksp), "KSPSetUp");
       ck(KSPGetPC(ksp, &pc), "KSPGetPC");
       ck(PCSetUp(pc), "PCSetUp");
+      // sub-solvers of block PCs (fieldsplit, bjacobi, asm) are set up here, else lazily in the first KSPSolve
+      ck(KSPSetUpOnBlocks(ksp), "KSPSetUpOnBlocks");
       cudaDeviceSynchronize();
       return now() - t0;
     };

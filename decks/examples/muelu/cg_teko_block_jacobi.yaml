@@ -1,6 +1,7 @@
 comment: >
   Two fields numbered one after the other: Teko block Jacobi, one MueLu hierarchy per block.
   Set split: to the system's blocks (analysis.json blocks).
+  MIS2 aggregation needs "aggregation: symmetrize graph after dropping" (MueLu 17.3 refuses it otherwise).
 lib: muelu
 solver: Pseudoblock CG
 split: {b0: [0, 1000], b1: [1000, 1500]}
@@ -8,5 +9,7 @@ precond_params:
   Inverse Type: BJ
   Inverse Factory Library:
     BJ: {Type: Block Jacobi, Inverse Type 1: M0, Inverse Type 2: M1}
-    M0: {Type: MueLu, "smoother: type": CHEBYSHEV, "aggregation: coloring algorithm": "mis2 aggregation"}
-    M1: {Type: MueLu, "smoother: type": CHEBYSHEV, "aggregation: coloring algorithm": "mis2 aggregation"}
+    M0: {Type: MueLu, "smoother: type": CHEBYSHEV, "aggregation: coloring algorithm": "mis2 aggregation",
+        "aggregation: symmetrize graph after dropping": strong wins}
+    M1: {Type: MueLu, "smoother: type": CHEBYSHEV, "aggregation: coloring algorithm": "mis2 aggregation",
+        "aggregation: symmetrize graph after dropping": strong wins}
