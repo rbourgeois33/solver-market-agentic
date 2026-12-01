@@ -315,7 +315,7 @@ def add_campaign(campaign: str, ds_dir: str) -> tuple[int, int]:
                                         "levels", "level_rows", "level_nnz")},
                "error": scrub(r.get("error") or "")[:2000],
                "setup_repeats": params.get("setup_repeats"), "solve_repeats": params.get("solve_repeats"),
-               # node: exclusive | shared (shared-node timings are noisier: never the best of the dataset)
+               # node: exclusive | shared (shared-node timings are noisier: the best only when no exclusive run exists)
                "node": e.get("node"), "cuda": ((e.get("stack") or {}).get("cuda") or {}).get("version"),
                "nvidia_driver": r.get("nvidia_driver"), "stack": e.get("stack"),
                "date": when.isoformat() if when else None, "run_id": e["id"], "campaign": cdir.name,
@@ -341,10 +341,15 @@ def _readable(r: dict) -> dict:
 
 def build(ds_dir: str) -> list[dict]:
     ds = Path(ds_dir)
-    runs = [r for r in _read_jsonl(ds / "runs.jsonl") if r["valid"] and r["cost_s"] and r.get("node") != "shared"]
+    # The best of a (matrix, gpu, k, tol) group comes from its exclusive-node runs (shared-node timings are
+    # noisier); a group with shared-node runs only takes its best from them, flagged node = shared.
+    runs = [r for r in _read_jsonl(ds / "runs.jsonl") if r["valid"] and r["cost_s"]]
     groups: dict[tuple, list[dict]] = {}
     for r in runs:
         groups.setdefault((r["matrix"], r["gpu"], r["k"], r["tol"]), []).append(r)
+    for key, rs in groups.items():
+        excl = [r for r in rs if r.get("node") != "shared"]
+        groups[key] = excl or rs
     best = []
     tested: dict[tuple, int] = {}
     allruns = _read_jsonl(ds / "runs.jsonl")
@@ -363,6 +368,7 @@ def build(ds_dir: str) -> list[dict]:
                      "t_solve_median": b["t_solve_median"],
                      "repeats_of_this_deck": len(same),
                      "cost_s_all_repeats": sorted(r["cost_s"] for r in same),
+                     "node": "shared" if b.get("node") == "shared" else "exclusive",
                      "deck": b["deck"], "deck_file": str(path.relative_to(ds)), "run_id": b["run_id"],
                      "configs_tested": tested[(m, gpu, k, tol)]})
     _write_jsonl(ds / "best.jsonl", best)
@@ -406,7 +412,8 @@ def _card(ds: Path, best: list[dict]) -> str:
         "|---|---|---|---|---|---|---|---|---|",
     ]
     for b in best:
-        lines.append(f"| {b['matrix']} | {b['gpu']} | {b['k']} | {b['tol']:g} | {b['cost_s'] * 1e3:.2f} ms | "
+        shared = " (shared node)" if b.get("node") == "shared" else ""
+        lines.append(f"| {b['matrix']} | {b['gpu']} | {b['k']} | {b['tol']:g} | {b['cost_s'] * 1e3:.2f} ms{shared} | "
                      f"{b['lib']} | {b['solver']} | {b['iterations']} | [{Path(b['deck_file']).name}]"
                      f"({b['deck_file']}) |")
     lines += ["", "## Matrices", "",

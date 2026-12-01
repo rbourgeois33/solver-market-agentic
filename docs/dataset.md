@@ -25,7 +25,8 @@ No hypotheses, comments or reasoning: decks and measurements only.
 - A matrix already present (same binary content) is not added twice: its entry gets the new name in `also_from`.
 - The best configuration is the lowest valid cost (`time_per_solve_ms` = (t_setup + k t_solve) / k, k = 0:
   solve time only) among runs on an exclusive node (shared-node timings are noisier; runs recorded before
-  the node was, are kept); repeats of the same deck are listed.
+  the node was, are kept); a matrix/GPU/k/tol with shared-node runs only takes its best from them, and its
+  `best.jsonl` row says `node: shared`. Repeats of the same deck are listed.
 - Local paths are stripped from everything published: any absolute path keeps only its file name.
 
 ## Commands
