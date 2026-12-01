@@ -12,7 +12,7 @@
 //   prec_side, belos_xml, muelu_xml).
 #pragma once
 
-#include <cuda_runtime.h>
+#include "sma_gpu.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -112,19 +112,19 @@ inline double median(std::vector<double> v) {
 }
 
 // ------------------------------------------------------------------ GPU memory sampler
-// Polls cudaMemGetInfo every ~1 ms on a background thread: peak device memory in use
+// Polls the device free/total memory every ~1 ms on a background thread: peak device memory in use
 // (all processes on this GPU; the dispatcher runs one benchmark at a time).
 class MemSampler {
  public:
   MemSampler() { baseline_ = used(); }
   static size_t used() {
     size_t free_b = 0, total_b = 0;
-    cudaMemGetInfo(&free_b, &total_b);
+    gpu::mem_info(&free_b, &total_b);
     return total_b - free_b;
   }
   static size_t total() {
     size_t free_b = 0, total_b = 0;
-    cudaMemGetInfo(&free_b, &total_b);
+    gpu::mem_info(&free_b, &total_b);
     return total_b;
   }
   void start() {
@@ -292,13 +292,7 @@ class Json {
   std::vector<std::pair<std::string, std::string>> items_;
 };
 
-inline std::string gpu_name() {
-  cudaDeviceProp p;
-  int dev = 0;
-  cudaGetDevice(&dev);
-  cudaGetDeviceProperties(&p, dev);
-  return p.name;
-}
+inline std::string gpu_name() { return gpu::device_name(); }
 
 // Common result fields filled by every driver.
 struct RunStats {

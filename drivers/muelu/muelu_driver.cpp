@@ -1,4 +1,4 @@
-// MueLu + Belos bench server on Tpetra (Kokkos CUDA node; Epetra is deprecated and not used).
+// MueLu + Belos bench server on Tpetra (Kokkos device node; Epetra is deprecated and not used).
 // Request keys: solver (Belos name), prec_side (left | right), belos_xml, muelu_xml, split (sma/deck.py:
 // CG-family solvers get MueLu as LEFT preconditioner, the others RIGHT, so that GMRES and BiCGStab
 // monitor the unpreconditioned residual).

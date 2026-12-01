@@ -1,5 +1,6 @@
 # Template rendered by `sma build` (step concretize) into $SMA_WORK/env/spack.yaml.
-# The CUDA arch comes from $SMA_CUDA_ARCH (machine env.sh) or the GPU of the node.
+# The GPU arch comes from $SMA_GPU_ARCH (machine env.sh) or the GPU of the node. A machine profile may ship
+# its own machines/<machine>/spack.yaml.in instead of this one (e.g. +rocm specs).
 # Changes go here (or in the overlay repo spack/repo), never in the rendered copy: it is rewritten.
 spack:
   include:
@@ -7,12 +8,12 @@ spack:
   repos:
     sma: @REPO_DIR@/spack/repo/spack_repo/sma
   specs:
-  - hypre@3.2.1 +cuda cuda_arch=@CUDA_ARCH@ +mpi +shared ~int64 ~fortran
+  - hypre@3.2.1 +cuda cuda_arch=@GPU_ARCH@ +mpi +gpu-aware-mpi +shared ~int64 ~fortran
   # +hypre: PCHYPRE (BoomerAMG inside PETSc, e.g. per fieldsplit block), same hypre as the hypre driver
-  - petsc@3.26.1 +cuda cuda_arch=@CUDA_ARCH@ +kokkos +mpi +shared ~fortran ~examples +hypre ~hdf5
+  - petsc@3.26.1 +cuda cuda_arch=@GPU_ARCH@ +kokkos +mpi +shared ~fortran ~examples +hypre ~hdf5
   # Trilinos 17 dropped Epetra/AztecOO/ML/Ifpack/Amesos: do not name their variants (they pin @:16).
   # Teko (block preconditioners, via Stratimikos) needs Thyra + Stratimikos + Anasazi in 17.x (overlay recipe).
-  - trilinos@17.3.0 +cuda cuda_arch=@CUDA_ARCH@ +wrapper +cusparse +kokkos +mpi +shared +float
+  - trilinos@17.3.0 +cuda cuda_arch=@GPU_ARCH@ +wrapper +cusparse +kokkos +mpi +shared +float
     +tpetra +belos +muelu +ifpack2 +amesos2 +thyra +stratimikos +teko +anasazi
     ~sacado ~fortran ~zoltan ~zoltan2
   packages:

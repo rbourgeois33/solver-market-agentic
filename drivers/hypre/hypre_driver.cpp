@@ -198,22 +198,22 @@ HYPRE_IJMatrix make_ij(HYPRE_Int n, const std::vector<HYPRE_Int>& ncols, const s
   size_t nnz = cols.size();
   HYPRE_Int *d_ncols, *d_rows, *d_cols;
   HYPRE_Real* d_vals;
-  cudaMalloc(&d_ncols, n * sizeof(HYPRE_Int));
-  cudaMalloc(&d_rows, n * sizeof(HYPRE_Int));
-  cudaMalloc(&d_cols, nnz * sizeof(HYPRE_Int));
-  cudaMalloc(&d_vals, nnz * sizeof(HYPRE_Real));
-  cudaMemcpy(d_ncols, ncols.data(), n * sizeof(HYPRE_Int), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_rows, rows.data(), n * sizeof(HYPRE_Int), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_cols, cols.data(), nnz * sizeof(HYPRE_Int), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_vals, vals.data(), nnz * sizeof(HYPRE_Real), cudaMemcpyHostToDevice);
+  gpu::alloc(&d_ncols, n * sizeof(HYPRE_Int));
+  gpu::alloc(&d_rows, n * sizeof(HYPRE_Int));
+  gpu::alloc(&d_cols, nnz * sizeof(HYPRE_Int));
+  gpu::alloc(&d_vals, nnz * sizeof(HYPRE_Real));
+  gpu::to_device(d_ncols, ncols.data(), n * sizeof(HYPRE_Int));
+  gpu::to_device(d_rows, rows.data(), n * sizeof(HYPRE_Int));
+  gpu::to_device(d_cols, cols.data(), nnz * sizeof(HYPRE_Int));
+  gpu::to_device(d_vals, vals.data(), nnz * sizeof(HYPRE_Real));
   HYPRE_IJMatrix ij;
   HYPRE_IJMatrixCreate(MPI_COMM_WORLD, 0, n - 1, 0, n - 1, &ij);
   HYPRE_IJMatrixSetObjectType(ij, HYPRE_PARCSR);
   HYPRE_IJMatrixInitialize_v2(ij, HYPRE_MEMORY_DEVICE);
   check(HYPRE_IJMatrixSetValues(ij, n, d_ncols, d_rows, d_cols, d_vals), "IJMatrixSetValues");
   check(HYPRE_IJMatrixAssemble(ij), "IJMatrixAssemble");
-  cudaDeviceSynchronize();
-  cudaFree(d_ncols); cudaFree(d_rows); cudaFree(d_cols); cudaFree(d_vals);
+  gpu::sync();
+  gpu::release(d_ncols); gpu::release(d_rows); gpu::release(d_cols); gpu::release(d_vals);
   return ij;
 }
 
@@ -313,12 +313,12 @@ struct HypreDriver {
     for (HYPRE_Int i = 0; i < n; ++i) rows[i] = i;
     HYPRE_Int* d_rows;
     HYPRE_Real *d_b, *d_zero;
-    cudaMalloc(&d_rows, n * sizeof(HYPRE_Int));
-    cudaMalloc(&d_b, n * sizeof(HYPRE_Real));
-    cudaMalloc(&d_zero, n * sizeof(HYPRE_Real));
-    cudaMemcpy(d_rows, rows.data(), n * sizeof(HYPRE_Int), cudaMemcpyHostToDevice);
-    cudaMemcpy(d_b, hb.data(), n * sizeof(HYPRE_Real), cudaMemcpyHostToDevice);
-    cudaMemset(d_zero, 0, n * sizeof(HYPRE_Real));
+    gpu::alloc(&d_rows, n * sizeof(HYPRE_Int));
+    gpu::alloc(&d_b, n * sizeof(HYPRE_Real));
+    gpu::alloc(&d_zero, n * sizeof(HYPRE_Real));
+    gpu::to_device(d_rows, rows.data(), n * sizeof(HYPRE_Int));
+    gpu::to_device(d_b, hb.data(), n * sizeof(HYPRE_Real));
+    gpu::zero(d_zero, n * sizeof(HYPRE_Real));
 
     HYPRE_IJVectorCreate(MPI_COMM_WORLD, 0, n - 1, &ijb);
     HYPRE_IJVectorSetObjectType(ijb, HYPRE_PARCSR);
@@ -333,17 +333,16 @@ struct HypreDriver {
     HYPRE_IJVectorSetValues(ijx, n, d_rows, d_zero);
     HYPRE_IJVectorAssemble(ijx);
     HYPRE_IJVectorGetObject(ijx, (void**)&x);
-    cudaDeviceSynchronize();
-    cudaFree(d_rows); cudaFree(d_b); cudaFree(d_zero);
+    gpu::sync();
+    gpu::release(d_rows); gpu::release(d_b); gpu::release(d_zero);
   }
 
   void zero_x() { HYPRE_ParVectorSetConstantValues(x, 0.0); }
 
   std::vector<double> x_host() {  // the device data of x, copied to the host (after the solve completes)
     std::vector<double> hx(n);
-    cudaDeviceSynchronize();
-    cudaMemcpy(hx.data(), hypre_VectorData(hypre_ParVectorLocalVector((hypre_ParVector*)x)), n * sizeof(HYPRE_Real),
-               cudaMemcpyDeviceToHost);
+    gpu::sync();
+    gpu::to_host(hx.data(), hypre_VectorData(hypre_ParVectorLocalVector((hypre_ParVector*)x)), n * sizeof(HYPRE_Real));
     return hx;
   }
 
@@ -435,20 +434,20 @@ struct HypreDriver {
       }
       if (bj.split.empty()) k->set_precond(amg);
       else k->set_precond((HYPRE_Solver)&bj, BlockJacobi::solve, BlockJacobi::setup);
-      cudaDeviceSynchronize();
+      gpu::sync();
       double t0 = now();
       k->setup(A, b, x);
-      cudaDeviceSynchronize();
+      gpu::sync();
       return now() - t0 + t_blocks;
     };
     auto solve = [&](int i) {
       zero_x();
-      cudaDeviceSynchronize();
+      gpu::sync();
       StdoutCapture cap;
       if (i < 0) cap.start();
       double t0 = now();
       k->solve(A, b, x);
-      cudaDeviceSynchronize();
+      gpu::sync();
       double tv = now() - t0;
       if (i < 0) {
         st.residual_history = parse_hypre_history(cap.stop(), bnorm);

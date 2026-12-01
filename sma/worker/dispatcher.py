@@ -55,14 +55,26 @@ def write_json(path: Path, obj: dict) -> None:
     os.replace(tmp, path)
 
 
-def gpu_env() -> dict:
-    """NVIDIA driver version and the CUDA version it supports, recorded with every result (the CUDA toolkit the
-    drivers were built with is in $SMA_WORK/env/stack.json)."""
+def _cmd(args: list[str]) -> str:
     try:
-        out = subprocess.run(["nvidia-smi"], capture_output=True, text=True, timeout=60).stdout
+        return subprocess.run(args, capture_output=True, text=True, timeout=60).stdout
     except (OSError, subprocess.SubprocessError):
-        out = ""
-    return {"host": socket.gethostname(), **parse_nvidia_smi(out)}
+        return ""
+
+
+def gpu_env() -> dict:
+    """GPU driver version, recorded with every result: gpu_driver (NVIDIA or AMD kernel driver), plus for NVIDIA
+    the CUDA version the driver supports (the GPU toolkit the drivers were built with is in
+    $SMA_WORK/env/stack.json)."""
+    nv = parse_nvidia_smi(_cmd(["nvidia-smi"]))
+    drv = nv["nvidia_driver"] or parse_rocm_smi(_cmd(["rocm-smi", "--showdriverversion"]))
+    return {"host": socket.gethostname(), "gpu_driver": drv, **nv}
+
+
+def parse_rocm_smi(text: str) -> str | None:
+    """AMD kernel driver version from `rocm-smi --showdriverversion` (None when absent)."""
+    m = re.search(r"Driver version:\s*([\w.-]+)", text)
+    return m and m.group(1)
 
 
 def parse_nvidia_smi(text: str) -> dict:

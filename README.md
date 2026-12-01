@@ -7,9 +7,9 @@ and hands you the fastest configuration that meets your tolerance.
 
 | library | AMG | Krylov methods | GPU backend |
 |---|---|---|---|
-| Trilinos 17.3 (Tpetra) | MueLu (smoothed aggregation, ...), Teko block preconditioners | Belos (CG, GMRES, ...) | Kokkos 5.2 + cuSPARSE |
-| hypre 3.2.1 | BoomerAMG (classical C/F splitting) | PCG, GMRES, FlexGMRES, LGMRES, COGMRES, BiCGSTAB | CUDA |
-| PETSc 3.26.1 | GAMG, BoomerAMG through PCHYPRE, fieldsplit | KSP (cg, gmres, ...) | aijkokkos / aijcusparse |
+| Trilinos 17.3 (Tpetra) | MueLu (smoothed aggregation, ...), Teko block preconditioners | Belos (CG, GMRES, ...) | Kokkos 5.2 + cuSPARSE / rocSPARSE |
+| hypre 3.2.1 | BoomerAMG (classical C/F splitting) | PCG, GMRES, FlexGMRES, LGMRES, COGMRES, BiCGSTAB | CUDA / HIP |
+| PETSc 3.26.1 | GAMG, BoomerAMG through PCHYPRE, fieldsplit | KSP (cg, gmres, ...) | aijkokkos / aijcusparse / aijhipsparse |
 
 ## What you get
 
@@ -35,10 +35,10 @@ What this example does not show: how the agent compares with library defaults or
 
 ## Requirements
 
-- A Linux cluster with **Slurm** and **NVIDIA GPU** nodes, a filesystem shared between the login and
-  compute nodes, and a CPU partition with internet access (to download sources). A single GPU workstation
+- A Linux cluster with **Slurm** and **NVIDIA or AMD GPU** nodes, a filesystem shared between the login and
+  compute nodes, and internet access somewhere (a CPU partition or the login node, to download sources). A single GPU workstation
   also works (`--mode local`).
-- **gcc, CUDA, a CUDA-aware MPI, cmake** (as modules or system packages), **git**, **Python >= 3.10** with
+- **gcc, CUDA or ROCm, a GPU-aware MPI, cmake** (as modules or system packages), **git**, **Python >= 3.10** with
   numpy, scipy, pyyaml and matplotlib, and **bubblewrap** (`bwrap`, for the agent's confined shell).
 - **[Claude Code](https://claude.com/claude-code)** (`claude`), logged in, on the node where you start
   campaigns.
@@ -225,8 +225,8 @@ The driver keeps the matrix on the GPU across configurations. For each one:
 - **valid** = the true relative residual ‖b − Ax‖/‖b‖, recomputed on the host from the original matrix, is
   ≤ tol for every timed solve, and the peak GPU memory (sampled every ~1 ms) is ≤ the limit.
 
-Every run records the node (exclusive or shared), the NVIDIA driver, and the version and Spack hash of each
-library and of the CUDA toolkit.
+Every run records the node (exclusive or shared), the GPU driver, and the version and Spack hash of each
+library and of the GPU toolkit (CUDA or HIP).
 
 ### What the agent may do
 
@@ -260,13 +260,15 @@ Details (contents, how the best is chosen, Hugging Face access): [docs/dataset.m
 
 ## Another machine
 
-A machine profile is a directory `machines/<name>/` with four files. Copy `machines/jean-zay/` and edit:
+A machine profile is a directory `machines/<name>/` with four files (five for a non-CUDA machine). Copy
+`machines/jean-zay/` (NVIDIA) or `machines/adastra-mi250/` (AMD) and edit:
 
 | file | what |
 |---|---|
-| `env.sh` | modules (gcc, CUDA, CUDA-aware MPI, cmake, python); `SMA_MACHINE=<name>`, `SMA_WORK`, `SMA_CUDA_ARCH` (e.g. 90 for H100); `SMA_DRIVER_LAUNCHER`, how a driver starts inside a GPU job (e.g. `srun --ntasks=1 ...`); the compiler, CUDA, MPI and cmake prefixes for Spack; Spack's `setup-env.sh` |
-| `packages.yaml.in` | Spack externals (compiler, CUDA, MPI, cmake), with `@GCC_PREFIX@`-style placeholders |
-| `cpu.slurm` | header of a CPU job with internet access (`#SBATCH` partition, cores, time), then `source machines/<name>/env.sh; "$@"` |
+| `env.sh` | modules (gcc, CUDA or ROCm, GPU-aware MPI, cmake, python); `SMA_MACHINE=<name>`, `SMA_WORK`, `SMA_GPU_BACKEND` (`cuda` or `hip`), `SMA_GPU_ARCH` (Spack's `cuda_arch`, e.g. 90 for H100, or `amdgpu_target`, e.g. gfx90a for MI250X); `SMA_DRIVER_LAUNCHER`, how a driver starts inside a GPU job (e.g. `srun --ntasks=1 ...`); `SMA_<X>_PREFIX` for every `@<X>_PREFIX@` of `packages.yaml.in`; Spack's `setup-env.sh` |
+| `packages.yaml.in` | Spack externals (compiler, CUDA or ROCm, MPI, cmake), with `@GCC_PREFIX@`-style placeholders |
+| `spack.yaml.in` | optional: the machine's own Spack environment (specs with `+rocm amdgpu_target=@GPU_ARCH@` ...) instead of the shared `spack/spack.yaml.in` (`+cuda`) |
+| `cpu.slurm` | header of a CPU job (`#SBATCH` partition, cores, time), then `source machines/<name>/env.sh; "$@"`. Without internet on compute nodes, resolve versions and download sources on the login node: `sma build --step concretize`, then the install step in a GPU job |
 | `gpu.slurm` | header of a one-GPU job (constraint, QoS, `--gres=gpu:1`), then `source machines/<name>/env.sh; "$@"` |
 
 Nothing else in the repository depends on the machine or the user. Slurm accounting (`sacct`) is optional.
@@ -275,7 +277,7 @@ Nothing else in the repository depends on the machine or the user. Slurm account
 
 - **No comparison yet with library defaults or with a non-LLM search** (random search, Bayesian
   optimisation) on the same budget. The example above compares the agent with its own first try.
-- **NVIDIA GPUs, Slurm or a single workstation, one GPU and one MPI rank.** The best configuration on one GPU
+- **NVIDIA or AMD GPUs, Slurm or a single workstation, one GPU and one MPI rank.** The best configuration on one GPU
   may not be the best on many.
 - **What a system can describe**: one matrix and one right-hand side, solved from x0 = 0. No near-null space
   or coordinates (e.g. rigid-body modes for elasticity), no sequence of matrices, no initial guess. Block

@@ -64,7 +64,7 @@ def validate(d: dict, nrows: int | None = None) -> dict:
         if not isinstance(d[s], dict):
             raise DeckError(f"{s} must be a mapping")
     if d["lib"] == "muelu" and d["backend_params"]:
-        raise DeckError("muelu has no backend_params (Kokkos/cuSPARSE choices are build-time)")
+        raise DeckError("muelu has no backend_params (Kokkos / vendor sparse library choices are build-time)")
     if "nullspace" in d:
         if d["lib"] != "petsc":
             raise DeckError("nullspace: is a PETSc deck key (hypre and MueLu have no null-space attachment)")

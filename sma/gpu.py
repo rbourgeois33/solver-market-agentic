@@ -19,6 +19,7 @@ from pathlib import Path
 
 import yaml
 
+from . import GPU_BACKENDS, gpu_backend
 from .deck import petsc_options, strip_fieldsplit
 
 COARSE = "coarsest level: host or GPU allowed"
@@ -27,7 +28,19 @@ RANK = {None: -1, "gpu": 0, "unknown": 0, "exempt": 0, "host_setup": 1, "host_on
 
 @lru_cache
 def rules() -> dict:
-    return yaml.safe_load((Path(__file__).with_name("gpu_support.yaml")).read_text())
+    """gpu_support.yaml, with each backend-keyed list ({cuda: [...], hip: [...]}) replaced by the list of
+    $SMA_GPU_BACKEND."""
+    return _for_backend(yaml.safe_load((Path(__file__).with_name("gpu_support.yaml")).read_text()), gpu_backend())
+
+
+def _for_backend(node, backend: str):
+    if isinstance(node, dict):
+        if node and set(node) <= set(GPU_BACKENDS):
+            return node.get(backend, [])
+        return {k: _for_backend(v, backend) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_for_backend(v, backend) for v in node]
+    return node
 
 
 def _f(key, value, status, source="", note="", rule=None):
@@ -109,8 +122,9 @@ def _petsc(deck: dict) -> list[dict]:
         except (TypeError, ValueError):
             on = False
         if on and opts["mat_type"] in pf["mat_types"]:
+            vendor = next(t for t in R["rules"]["mat_type"]["gpu"] if "kokkos" not in t)
             out.append(_f(key, value, "invalid", pf["source"],
-                          f"crashes with mat_type {opts['mat_type']} (PETSc bug); it runs with mat_type aijcusparse"))
+                          f"crashes with mat_type {opts['mat_type']} (PETSc bug); use the vendor matrix type ({vendor})"))
     return out
 
 

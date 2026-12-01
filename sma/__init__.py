@@ -24,3 +24,14 @@ def sma_work() -> Path:
     if not w:
         raise SystemExit("SMA_WORK is not set (source machines/<machine>/env.sh)")
     return Path(w)
+
+
+GPU_BACKENDS = ("cuda", "hip")
+
+
+def gpu_backend() -> str:
+    """GPU runtime of this machine's stack: cuda or hip (SMA_GPU_BACKEND, set by machines/<machine>/env.sh)."""
+    b = os.environ.get("SMA_GPU_BACKEND")
+    if b not in GPU_BACKENDS:
+        raise SystemExit(f"SMA_GPU_BACKEND={b!r}: must be one of {', '.join(GPU_BACKENDS)} (source machines/<machine>/env.sh)")
+    return b

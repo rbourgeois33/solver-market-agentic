@@ -1,12 +1,13 @@
 cmake_minimum_required(VERSION 3.24)
-# Configure with -DCMAKE_CXX_COMPILER=<kokkos nvcc_wrapper> (Trilinos was built with it).
+# Configure with -DCMAKE_CXX_COMPILER=<the compiler Trilinos/Kokkos was built with: nvcc_wrapper or hipcc>.
 project(sma_muelu_driver CXX)
 find_package(MPI REQUIRED COMPONENTS CXX)
-find_package(CUDAToolkit REQUIRED)
+include(${CMAKE_CURRENT_SOURCE_DIR}/../common/sma_gpu.cmake)
 find_package(OpenMP)
 find_package(Trilinos REQUIRED COMPONENTS MueLu Belos Tpetra Teuchos Ifpack2 Amesos2 Teko Stratimikos ThyraTpetraAdapters)
 set(CMAKE_CXX_STANDARD 20)
 add_executable(sma_muelu muelu_driver.cpp)
 target_include_directories(sma_muelu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../common)
-target_link_libraries(sma_muelu PRIVATE Trilinos::all_selected_libs MPI::MPI_CXX CUDA::cudart $<$<BOOL:${OpenMP_CXX_FOUND}>:OpenMP::OpenMP_CXX>)
+target_link_libraries(sma_muelu PRIVATE Trilinos::all_selected_libs MPI::MPI_CXX ${SMA_GPU_LIBS} $<$<BOOL:${OpenMP_CXX_FOUND}>:OpenMP::OpenMP_CXX>)
+target_compile_definitions(sma_muelu PRIVATE ${SMA_GPU_DEFS})
 install(TARGETS sma_muelu)

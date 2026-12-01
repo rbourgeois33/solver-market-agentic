@@ -4,7 +4,8 @@
 module purge
 module load arch/h100 gcc/13.3.0 cuda/12.8.0 openmpi/4.1.6-cuda cmake/3.31.4 python/3.11.5 2>/dev/null
 export SMA_MACHINE=jean-zay
-export SMA_CUDA_ARCH=90                       # H100 (the CPU job that renders the spack env has no GPU)
+export SMA_GPU_BACKEND=cuda
+export SMA_GPU_ARCH=90                        # H100 (the CPU job that renders the spack env has no GPU)
 export PATH=$(cd $(dirname ${BASH_SOURCE[0]})/../.. && pwd)/bin:$PATH   # the sma command
 # Each driver is its own 1-rank job step inside the GPU job (mpirun is a stub here).
 export SMA_DRIVER_LAUNCHER="srun --ntasks=1 --cpus-per-task=24 --gres=gpu:1"

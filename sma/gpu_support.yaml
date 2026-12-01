@@ -3,6 +3,8 @@
 # unified memory) | host_setup | do_not_try | invalid | exempt | unknown (no rule: allowed, no guarantee).
 # The coarsest-level solve is exempt: it may run on the host, and GPU smoothers may be used there too.
 # Versions this was checked against: hypre 3.2.1, PETSc 3.26.1, Trilinos 17.3.0.
+# Lists that depend on the GPU runtime are keyed by backend ({cuda: [...], hip: [...]}); sma/gpu.py keeps
+# the one of $SMA_GPU_BACKEND.
 
 hypre:
   # precond_params keys (BoomerAMG). "Name:k" keys are matched on Name; see "exempt".
@@ -39,13 +41,17 @@ petsc:
   # Prefixes fieldsplit_<name>_ (sub-solvers of a split, any depth) are stripped first.
   rules:
     mat_type:
-      gpu: [aijkokkos, aijcusparse, seqaijkokkos, seqaijcusparse, mpiaijkokkos, mpiaijcusparse]
+      gpu:
+        cuda: [aijkokkos, aijcusparse, seqaijkokkos, seqaijcusparse, mpiaijkokkos, mpiaijcusparse]
+        hip: [aijkokkos, aijhipsparse, seqaijkokkos, seqaijhipsparse, mpiaijkokkos, mpiaijhipsparse]
       otherwise: host_only
-      source: "PETSc GPU roadmap (https://petsc.org/release/overview/gpu_roadmap/): GPU matrices are MATAIJCUSPARSE / MATAIJKOKKOS"
+      source: "PETSc GPU roadmap (https://petsc.org/release/overview/gpu_roadmap/): GPU matrices are MATAIJCUSPARSE / MATAIJHIPSPARSE / MATAIJKOKKOS"
     vec_type:
-      gpu: [kokkos, cuda, seqkokkos, seqcuda, mpikokkos, mpicuda]
+      gpu:
+        cuda: [kokkos, cuda, seqkokkos, seqcuda, mpikokkos, mpicuda]
+        hip: [kokkos, hip, seqkokkos, seqhip, mpikokkos, mpihip]
       otherwise: host_only
-      source: "PETSc GPU roadmap: Vec status SUPPORTED for CUDA and Kokkos"
+      source: "PETSc GPU roadmap: Vec status SUPPORTED for CUDA, HIP and Kokkos"
     pc_type:
       gpu: [none, jacobi, pbjacobi, vpbjacobi, gamg, mg, hypre]
       host_only: [sor, eisenstat]
@@ -58,7 +64,9 @@ petsc:
             richardson, chebyshev, preonly, minres, symmlq]
       otherwise: unknown
       source: "these KSP implementations use only Vec/Mat operations (src/ksp/ksp/impls/*), which run on the device for VECKOKKOS / MATAIJKOKKOS (gpu_roadmap); small dense Hessenberg/least-squares work stays on the host by design"
-  factor_gpu_solvers: [kokkos, cusparse]
+  factor_gpu_solvers:
+    cuda: [kokkos, cusparse]
+    hip: [kokkos, hipsparse]
   # Invalid combination (refused, not charged): crashes the process (a PETSc 3.26.1 bug).
   prolongator_filter_crash:
     mat_types: [aijkokkos, seqaijkokkos, mpiaijkokkos]

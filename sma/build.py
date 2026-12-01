@@ -4,7 +4,7 @@ Two steps, each runnable on its own with --step:
   concretize  render the spack environment for this machine, concretize, fetch the sources of what is
               not installed (needs internet; GPU nodes are often offline)
   install     spack install, build the drivers, build the catalogues (needs a GPU: configure tests
-              of CUDA libraries run GPU code)
+              of GPU libraries run GPU code)
 Mode slurm: concretize in a CPU job, install in a GPU job after it (machines/<machine>/{cpu,gpu}.slurm);
 the command waits for both and reports. Mode local (a machine with a GPU and internet): both steps here.
 --drivers rebuilds only the drivers (CPU job in mode slurm).
@@ -23,11 +23,12 @@ import time
 
 from pathlib import Path
 
-from . import REPO_DIR, slurm, sma_work
+from . import REPO_DIR, gpu_backend, slurm, sma_work
 
 STACK = "kokkos kokkos-kernels umpire camp hypre petsc trilinos"
-# Recorded with every run (stack.json): what the measured libraries were built from.
-RECORDED = ("hypre", "petsc", "trilinos", "kokkos", "kokkos-kernels", "cuda")
+# Recorded with every run (stack.json): what the measured libraries were built from, plus the GPU toolkit
+# (spack package cuda or hip, by SMA_GPU_BACKEND).
+RECORDED = ("hypre", "petsc", "trilinos", "kokkos", "kokkos-kernels")
 
 
 def stack_file() -> Path:
@@ -35,8 +36,8 @@ def stack_file() -> Path:
 
 
 def write_stack() -> int:
-    """$SMA_WORK/env/stack.json: version and spack hash of the libraries and CUDA toolkit the drivers link."""
-    out = subprocess.run(["bash", "-c", f"spack -e {sma_work() / 'env'} find --json {' '.join(RECORDED)}"],
+    """$SMA_WORK/env/stack.json: version and spack hash of the libraries and GPU toolkit the drivers link."""
+    out = subprocess.run(["bash", "-c", f"spack -e {sma_work() / 'env'} find --json {' '.join(RECORDED)} {gpu_backend()}"],
                          cwd=REPO_DIR, capture_output=True, text=True)
     if out.returncode:
         print(out.stderr[-2000:], flush=True)

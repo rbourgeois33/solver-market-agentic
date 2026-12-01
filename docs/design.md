@@ -59,13 +59,16 @@ logging its reasoning. Results go, by an explicit command, to a public dataset o
 | Final outputs | `index.md`, `report.png` (log evolution), `report.md` (ranking, failures, every configuration linked to `runs/<id>/`), `best.yaml`, `reasoning.md` (final summary), `suggestions.md`, `transcripts/`. |
 | Record of the agent | `reasoning.md` in a fixed structure: analysis, plan, per batch hypotheses -> runs -> results -> conclusions, final summary. |
 | Build | spack environment `spack/spack.yaml.in`, pinned versions, overlay repo `spack/repo` (subclasses of spack's builtin recipes: newer versions, minimal changes). The agent does not edit the build: it may write suggestions, which we implement (the recipe converges over time). |
-| Versions | hypre 3.2.1, PETSc 3.26.1 (+kokkos), Trilinos 17.3.0 (Tpetra, MueLu, Belos, Ifpack2, Amesos2, Teko, Stratimikos, Thyra; +cusparse, +float), Kokkos / Kokkos Kernels 5.2.2. |
+| Versions | hypre 3.2.1, PETSc 3.26.1 (+kokkos), Trilinos 17.3.0 (Tpetra, MueLu, Belos, Ifpack2, Amesos2, Teko, Stratimikos, Thyra; +cusparse or rocSPARSE, +float), Kokkos / Kokkos Kernels 5.2.2. |
 | BLAS/LAPACK | netlib-lapack (only CPU-side small dense work). |
 | GPUs | 1 GPU / 1 MPI rank in v1; drivers use distributed objects so multi-GPU is a later option. |
 
 ## Build rules
 - Resolve versions and download sources where there is internet; **build on a GPU node**: configure-time test
-  programs that link CUDA need the GPU driver.
+  programs that link CUDA/HIP need the GPU driver.
+- GPU runtime: `SMA_GPU_BACKEND=cuda|hip` (machine env.sh). The drivers' few runtime calls go through
+  `drivers/common/sma_gpu.hpp`; GPU-rule lists that differ by runtime are keyed by backend in
+  `sma/gpu_support.yaml`; a machine may ship its own `spack.yaml.in`.
 - Spack does not expand environment variables in external paths: `sma build` writes them in from the
   loaded modules (`machines/<name>/packages.yaml.in`).
 - Drivers keep their RPATH and are configured from scratch on every build (library install paths change).

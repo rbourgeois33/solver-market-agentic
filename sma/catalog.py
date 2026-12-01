@@ -1,6 +1,6 @@
 """Parameter catalogues: every parameter each installed library accepts, from the library itself.
 
-Built once per library build (`sma catalog`, on a GPU node: the drivers initialise CUDA):
+Built once per library build (`sma catalog`, on a GPU node: the drivers initialise the GPU):
   hypre  : hypre_params.json, generated from the installed headers at driver build time
            (drivers/hypre/gen_params.py): every setter, its C signature and the header's doc comment.
   muelu  : `sma_muelu --catalog`: MueLu::MasterList (all MueLu parameters + defaults),

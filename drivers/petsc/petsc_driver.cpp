@@ -178,14 +178,14 @@ struct PetscDriver {
         }
       }
       ck(VecSet(x, 0.0), "VecSet");
-      cudaDeviceSynchronize();
+      gpu::sync();
       double t0 = now();
       ck(KSPSetUp(ksp), "KSPSetUp");
       ck(KSPGetPC(ksp, &pc), "KSPGetPC");
       ck(PCSetUp(pc), "PCSetUp");
       // sub-solvers of block PCs (fieldsplit, bjacobi, asm) are set up here, else lazily in the first KSPSolve
       ck(KSPSetUpOnBlocks(ksp), "KSPSetUpOnBlocks");
-      cudaDeviceSynchronize();
+      gpu::sync();
       return now() - t0;
     };
     std::vector<PetscReal> hist(RESIDUAL_HISTORY_MAX);
@@ -193,10 +193,10 @@ struct PetscDriver {
       ck(VecSet(x, 0.0), "VecSet");
       // warm-up solve (untimed): record the residual history of the monitored norm
       if (i < 0) ck(KSPSetResidualHistory(ksp, hist.data(), (PetscCount)hist.size(), PETSC_TRUE), "KSPSetResidualHistory");
-      cudaDeviceSynchronize();
+      gpu::sync();
       double t0 = now();
       ck(KSPSolve(ksp, b, x), "KSPSolve");
-      cudaDeviceSynchronize();
+      gpu::sync();
       double tv = now() - t0;
       if (i < 0) {
         const PetscReal* a = nullptr;
