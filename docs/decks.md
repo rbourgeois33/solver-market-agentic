@@ -81,7 +81,9 @@ status of every value of a deck without running it; the statuses are listed in `
 
 PETSc driver: `log_view: ""` prints the per-run PETSc log into `runs/<id>/lib.log` (driver restarted after
 it), with GPU event timing on (`-log_view_gpu_time`, so GPU events get a time instead of `n/a`); `sma log RUN`
-summarises it (top events, host flops, device-to-host copies), as well as `ksp_view` and `ksp_monitor` output; matrix options other than `mat_type` (e.g. `mat_cusparse_spmv_alg` in backend_params) get a fresh matrix
+summarises it (top events, host flops, device-to-host copies), as well as `ksp_view` and `ksp_monitor` output.
+GPU timing synchronizes around every event: such a run's t_solve is much slower (e.g. 12.9 ms vs 4.8 ms on a
+262k-row Poisson), so use it to see where time goes, not to compare costs; matrix options other than `mat_type` (e.g. `mat_cusparse_spmv_alg` in backend_params) get a fresh matrix
 for that run, so they apply and never leak into later runs.
 
 MueLu `"half precision": true` is handled by the driver, not by MueLu (upstream only the Stratimikos
