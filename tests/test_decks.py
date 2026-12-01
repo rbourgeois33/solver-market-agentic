@@ -93,3 +93,14 @@ def test_setup_default_refused_only_when_measured():
     d = D.validate({"lib": "muelu", "solver": "Pseudoblock CG", "precond_params": {"smoother: type": "CHEBYSHEV"}})
     assert gpu.refused(d) == []
     assert [f["key"] for f in gpu.refused(d, setup_measured=True)] == ["aggregation: coloring algorithm (default)"]
+
+
+def test_nullspace_key_petsc_only(tmp_path):
+    d = petsc(precond_params={"pc_type": "gamg"}, nullspace="constant")
+    req = D.translate(d, 1e-6, tmp_path)
+    assert req["nullspace"] == "constant"
+    assert "nullspace" not in (tmp_path / "petsc.opts").read_text()
+    with pytest.raises(D.DeckError, match="only value"):
+        petsc(nullspace="rigid")
+    with pytest.raises(D.DeckError, match="PETSc deck key"):
+        D.validate({"lib": "hypre", "solver": "pcg", "nullspace": "constant"})

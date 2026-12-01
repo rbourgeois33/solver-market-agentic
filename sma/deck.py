@@ -49,7 +49,7 @@ def load(path: str | Path, nrows: int | None = None) -> dict:
 def validate(d: dict, nrows: int | None = None) -> dict:
     if not isinstance(d, dict):
         raise DeckError("deck must be a mapping")
-    extra = set(d) - {"lib", "solver", *SECTIONS, "comment", "split", "blocks"}
+    extra = set(d) - {"lib", "solver", *SECTIONS, "comment", "split", "blocks", "nullspace"}
     if extra:
         raise DeckError(f"unknown top-level keys: {sorted(extra)}")
     if d.get("lib") not in LIBS:
@@ -65,6 +65,12 @@ def validate(d: dict, nrows: int | None = None) -> dict:
             raise DeckError(f"{s} must be a mapping")
     if d["lib"] == "muelu" and d["backend_params"]:
         raise DeckError("muelu has no backend_params (Kokkos/cuSPARSE choices are build-time)")
+    if "nullspace" in d:
+        if d["lib"] != "petsc":
+            raise DeckError("nullspace: is a PETSc deck key (hypre and MueLu have no null-space attachment)")
+        if d["nullspace"] != "constant":
+            raise DeckError("nullspace: the only value is `constant` (the constant vector as right and left "
+                            "null space: KSP removes it from b and from the iterates)")
     if d["lib"] == "petsc":
         _validate_petsc(d)
     _validate_split(d, nrows)
@@ -238,6 +244,8 @@ def translate(d: dict, tol: float, out_dir: Path) -> dict:
     else:
         (out_dir / "petsc.opts").write_text(to_petsc(d, tol))  # no trailing newline (PETSc splits on spaces)
         req["config"] = str(out_dir / "petsc.opts")
+        if d.get("nullspace"):
+            req["nullspace"] = d["nullspace"]
     if d.get("split"):  # one 'split <name> <start> <end>' line per block, in row order
         (out_dir / "split.txt").write_text("".join(f"split {n} {a} {b}\n" for n, (a, b) in d["split"].items()))
         req["split"] = str(out_dir / "split.txt")

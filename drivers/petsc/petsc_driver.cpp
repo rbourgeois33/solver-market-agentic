@@ -114,9 +114,16 @@ struct PetscDriver {
     Mat A = own_mat ? new_mat(mat_type, true) : get_mat(mat_type);
     // -log_view: PETSc reads it only at PetscInitialize; this server turns logging on for this request and
     // prints the log into lib.log after the timed runs (timings then include the logging overhead).
+    // GPU events have no time in the log ("n/a") unless GPU timing is on (-log_view_gpu_time, read only at
+    // PetscInitialize too): turned on with -log_view (the process restarts after a log_view request anyway).
     PetscBool log_view = PETSC_FALSE;
     PetscOptionsHasName(nullptr, nullptr, "-log_view", &log_view);
-    if (log_view) ck(PetscLogDefaultBegin(), "PetscLogDefaultBegin");
+    if (log_view) {
+      PetscBool gpu_time_set = PETSC_FALSE;
+      PetscOptionsHasName(nullptr, nullptr, "-log_view_gpu_time", &gpu_time_set);  // marks it used
+      PetscLogGpuTime();  // error only if already on (a second log_view in the same process): ignored
+      ck(PetscLogDefaultBegin(), "PetscLogDefaultBegin");
+    }
     Vec x, b;
     ck(MatCreateVecs(A, &x, &b), "MatCreateVecs");
     if (!vec_type.empty()) { ck(VecSetType(x, vec_type.c_str()), "VecSetType"); ck(VecSetType(b, vec_type.c_str()), "VecSetType"); }
@@ -138,6 +145,16 @@ struct PetscDriver {
     KSP ksp = nullptr;
     PC pc = nullptr;
     bool first = true;
+    // deck `nullspace: constant`: the constant vector as null space AND transpose null space of A, so KSPSolve
+    // removes the incompatible constant component from b and from the iterates (A is cached: detached after the run)
+    const bool nullspace = rq.get("nullspace") == "constant";
+    if (nullspace) {
+      MatNullSpace ns;
+      ck(MatNullSpaceCreate(PETSC_COMM_WORLD, PETSC_TRUE, 0, nullptr, &ns), "MatNullSpaceCreate");
+      ck(MatSetNullSpace(A, ns), "MatSetNullSpace");
+      ck(MatSetTransposeNullSpace(A, ns), "MatSetTransposeNullSpace");
+      MatNullSpaceDestroy(&ns);
+    }
     auto release = [&] {
       if (ksp) KSPDestroy(&ksp);
       ksp = nullptr;
@@ -171,14 +188,28 @@ struct PetscDriver {
       cudaDeviceSynchronize();
       return now() - t0;
     };
+    std::vector<PetscReal> hist(RESIDUAL_HISTORY_MAX);
     auto solve = [&](int i) {
       ck(VecSet(x, 0.0), "VecSet");
+      // warm-up solve (untimed): record the residual history of the monitored norm
+      if (i < 0) ck(KSPSetResidualHistory(ksp, hist.data(), (PetscCount)hist.size(), PETSC_TRUE), "KSPSetResidualHistory");
       cudaDeviceSynchronize();
       double t0 = now();
       ck(KSPSolve(ksp, b, x), "KSPSolve");
       cudaDeviceSynchronize();
       double tv = now() - t0;
-      if (i < 0) return tv;
+      if (i < 0) {
+        const PetscReal* a = nullptr;
+        PetscCount na = 0;
+        if (KSPGetResidualHistory(ksp, &a, &na) == 0 && na > 0 && a[0] > 0) {
+          st.residual_history.assign(a, a + na);
+          for (double& v : st.residual_history) v /= a[0];
+          KSPNormType nt;
+          KSPGetNormType(ksp, &nt);
+          st.residual_history_norm = KSPNormTypes[nt];
+        }
+        return tv;
+      }
       PetscInt it;
       KSPGetIterationNumber(ksp, &it);
       st.iters_all.push_back((int)it);
@@ -247,6 +278,10 @@ struct PetscDriver {
     }
     VecDestroy(&x);
     VecDestroy(&b);
+    if (nullspace) {
+      MatSetNullSpace(A, nullptr);
+      MatSetTransposeNullSpace(A, nullptr);
+    }
     if (own_mat) MatDestroy(&A);
     ck(PetscOptionsClear(nullptr), "PetscOptionsClear");
 
