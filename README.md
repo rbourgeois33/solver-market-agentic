@@ -70,6 +70,8 @@ repository root.
 # 1. A system: a built-in test matrix, your own matrix, or one from the public dataset
 sma prepare poisson3d:64 --out $SMA_WORK/data/poisson64       # 262k unknowns, takes seconds
 sma prepare my_matrix.mtx --out $SMA_WORK/data/mysys           # MatrixMarket or PETSc binary; --rhs FILE
+#    (a singular A with an incompatible b: b is projected onto range(A), with a WARNING; --no-project-rhs
+#     keeps it; see docs/decks.md, "Singular systems")
 sma dataset get trust_vef_P0_2592000                           # -> $SMA_WORK/data/trust_vef_P0_2592000
 
 # 2. A campaign. Run it inside tmux: it lasts minutes to hours and stops if the terminal closes.
@@ -173,6 +175,10 @@ sma worker stop                                # it also exits after 10 idle min
 | `sma gpu-check DECK` | whether a configuration would be refused as not GPU-only (no run) |
 | `sma split-stats SYSTEM --at ROW` | exact statistics of a split of the matrix into row blocks |
 | `sma shell 'SCRIPT'` | a shell script that may only write in the campaign's `decks/` and `work/` |
+| `sma derive BASE NEW --set K=V [--unset K] [--sweep K V1 V2 ...]` | a deck from another one, key by key, validated (writes only in the campaign's `decks/`) |
+| `sma runs [--sort cost] [--valid] [--grep RE]` | one line per run: cost, iterations, true relres, reason, why |
+| `sma show RUN [RUN2]` | one run in detail (per-solve times and iterations, residual history, hierarchy, deck), or two compared (metrics, overlap of the timing ranges, deck changes); RUN = id, id fragment, deck name, `best`, `last` |
+| `sma log RUN` | digest of the run's library output (PETSc log_view / ksp_view / ksp_monitor, hypre tables, MueLu summary) |
 | `sma status`, `sma report` | budget and best so far; refresh the chart and table |
 | `sma worker start\|stop\|status` | the GPU worker job |
 

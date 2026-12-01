@@ -103,6 +103,11 @@ def prompt(c: Campaign, mode: str, session: int) -> str:
     user_note = c.dir / "note.md"  # sma campaign --note
     if user_note.exists() and user_note.read_text().strip():
         note += "\n\n## Note from the user\n" + user_note.read_text().strip() + "\n"
+    proj = sysmeta.get("rhs_projection")
+    rhs_note = ("- **The right-hand side was projected at prepare time**: A is singular (constant null space) and the "
+                f"given b had a constant component of {proj['floor_before']:.2e}*||b||, which no solver can remove. "
+                "`b.vec` is b - mean(b) (original in `b.orig.vec`); validity is measured against it. See "
+                "`$repo/docs/decks.md`, \"Singular systems\", for solver advice.\n" if proj else "")
     t = string.Template((REPO_DIR / "prompts" / "agent.md").read_text())
     return t.substitute(
         budget=p["budget"], campaign=c.dir, system=p["system"], nrows=sysmeta.get("nrows"), nnz=sysmeta.get("nnz"),
@@ -110,6 +115,7 @@ def prompt(c: Campaign, mode: str, session: int) -> str:
         objective=objective, libs=", ".join(p["libs"]), krylov=", ".join(p["krylov"]), amg=", ".join(p["amg"]),
         setup_repeats=p["setup_repeats"], solve_repeats=p["solve_repeats"], warmup=p.get("warmup", 1), extra_tools=extra,
         repo=REPO_DIR, share=sma_work() / "share" / "sma", session_note=note,
+        rhs_note=string.Template(rhs_note).safe_substitute(repo=REPO_DIR),
         setup_rule=("The setup is not measured here (k = 0): setup work on the host is allowed." if k == 0 else
                     "The setup is measured (k > 0), so it must run on the GPU too: host setup options are "
                     "refused, library defaults included (e.g. MueLu's default \"serial\" aggregation coloring)."))

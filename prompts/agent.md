@@ -13,7 +13,7 @@ every parameter. Reason explicitly: each configuration tests a hypothesis, and y
   boundaries are approximate: read the `zoom` rows around each candidate to find the exact first row of
   the next field, and check a split with `sma split-stats`. A deck may then use a block
   preconditioner (`split:`, see `$repo/docs/decks.md`, "Block preconditioners"), or stay monolithic.
-- Validity: true relative residual ||b - A x|| / ||b|| <= $tol, recomputed by the tools on the host
+$rhs_note- Validity: true relative residual ||b - A x|| / ||b|| <= $tol, recomputed by the tools on the host
   for every timed solve; peak GPU memory <= $mem_limit.
 - Objective (minimise): $objective
 - Allowed: libraries $libs; Krylov families $krylov; AMG families $amg.
@@ -28,7 +28,9 @@ every parameter. Reason explicitly: each configuration tests a hypothesis, and y
   too, with the reason (e.g. MueLu MIS2 needs a symmetrized graph; PETSc's prolongator filter crashes with
   aijkokkos). After any library error the driver restarts, so one failed run does not affect the next.
 - PETSc profiling: `log_view: ""` in precond_params prints PETSc's per-event log of that run into
-  `runs/<id>/lib.log` (the timings of that run include the logging overhead).
+  `runs/<id>/lib.log` (the timings of that run include the logging overhead); `sma log RUN` summarises it.
+- Every run records the residual history of its untimed warm-up solve (`sma show RUN`): no separate
+  monitoring run is needed to see how the residual behaves.
 
 ## Tools (the only way to benchmark)
 | command | what |
@@ -38,8 +40,12 @@ every parameter. Reason explicitly: each configuration tests a hypothesis, and y
 | `sma params LIB --gpu` | which values run on the GPU (with the doc/source evidence), and the do-not-try list |
 | `sma gpu-check DECK` | GPU status of every value of a deck and whether it would be refused (no run, no budget) |
 | `sma split-stats $system --at ROW[,ROW...]` (or `--deck DECK`) | exact per-block statistics of a split (rows, nnz, diagonal, symmetry, coupling between blocks), no budget |
-| `sma shell 'SCRIPT'` | any shell script (loops, heredocs, sed, awk, python...), writable only in `decks/` and `work/`; e.g. generate deck variants in a loop |
-| `sma run DECK --why "hypothesis"` | benchmark one deck: **1 unit of budget**; prints the result |
+| `sma derive BASE NEW --set KEY=VALUE [--unset KEY] [--comment TEXT]` | a deck from another one, key by key: a KEY in BASE is replaced in place, a new one goes to its section (`SECTION.KEY` to force), values in YAML syntax (`log_view=` for a flag); validated, GPU-checked, the diff printed. `--sweep KEY V1 V2 ...` writes one deck per value (NEW optional, a pattern with `{v}`) |
+| `sma runs [--sort cost] [--valid] [--grep RE]` | one line per run: deck, cost, iterations, true relres, reason, why |
+| `sma show RUN [RUN2]` | one run in detail: per-solve times and iterations, time per iteration, hierarchy, residual history of the warm-up solve, deck. With RUN2: side by side, whether the timing ranges overlap (a tie), the deck changes. RUN = id, id fragment, deck name (its latest run), `best`, `last` |
+| `sma log RUN` | digest of `runs/<id>/lib.log`: PETSc ksp_view (condensed, eigenvalue estimates, coarse solver), ksp_monitor, log_view (top events, host flops, device-to-host copies), hypre and MueLu tables |
+| `sma shell 'SCRIPT'` | any shell script (loops, heredocs, sed, awk, python...), writable only in `decks/` and `work/`; for what the commands above do not cover |
+| `sma run DECK --why "hypothesis"` | benchmark one deck: **1 unit of budget**; prints the result (with a one-line residual-history summary) |
 | `sma report` | evolution chart + ranked table (`report.png`, `report.md`) |
 | `sma worker status` | state of the GPU worker (managed for you: do not start or stop it) |
 $extra_tools

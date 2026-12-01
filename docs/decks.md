@@ -12,7 +12,11 @@ precond_params: {...} # native AMG parameters
 backend_params: {...} # library-wide GPU settings (hypre, petsc)
 split: {...}          # optional: block preconditioners, see below
 blocks: {...}         # hypre with split: only
+nullspace: constant   # petsc only, optional: see "Singular systems"
 ```
+
+Write variants with `sma derive BASE NEW --set KEY=VALUE --unset KEY` (or `--sweep KEY V1 V2 ...`) rather
+than with `sed`: it edits the YAML, places a new key in its section and validates the result.
 
 | lib | solver | solver_params | precond_params | backend_params |
 |---|---|---|---|---|
@@ -76,12 +80,48 @@ status of every value of a deck without running it; the statuses are listed in `
 ## Driver notes
 
 PETSc driver: `log_view: ""` prints the per-run PETSc log into `runs/<id>/lib.log` (driver restarted after
-it); matrix options other than `mat_type` (e.g. `mat_cusparse_spmv_alg` in backend_params) get a fresh matrix
+it), with GPU event timing on (`-log_view_gpu_time`, so GPU events get a time instead of `n/a`); `sma log RUN`
+summarises it (top events, host flops, device-to-host copies), as well as `ksp_view` and `ksp_monitor` output; matrix options other than `mat_type` (e.g. `mat_cusparse_spmv_alg` in backend_params) get a fresh matrix
 for that run, so they apply and never leak into later runs.
 
 MueLu `"half precision": true` is handled by the driver, not by MueLu (upstream only the Stratimikos
 adapter implements it; `CreateTpetraPreconditioner` accepts and ignores it): float copy of A, MueLu
 hierarchy in float, applied in the double-precision Belos solve. The float copy counts in the setup time.
+
+Residual history: every driver records the residual norms of the untimed warm-up solve in `result.json`
+(`residual_history`, relative to the first norm; `residual_history_norm` says which norm the library
+monitored). `sma run` prints a one-line summary (growth above r0, non-decreasing steps) and `sma show RUN`
+the full list: no monitor-only run (`ksp_monitor`, hypre `PrintLevel`) is needed for it.
+
+## Singular systems
+
+When every row of A sums to zero (pure Neumann / periodic Laplacian, pressure Poisson), A is singular with
+the constant vector in its null space. `analysis.json` then has an `rhs` section:
+
+- If the column sums are zero too (e.g. A symmetric), the constant vector is also the **left** null space,
+  and `rhs.relres_floor = |sum b| / (sqrt(n) ||b||)` is the lowest true relative residual any solver can
+  reach. When it is above 1e-12, `sma prepare` **projects b** onto range(A) (`b - mean(b)`), keeps the original
+  as `b.orig.vec`, records `rhs_projection` in `system.json` and prints a WARNING (`--no-project-rhs` keeps b
+  as given). Validity is then measured against the projected b.
+- If the column sums are not zero, the left null space is unknown: nothing is projected and a hint warns
+  that b may be incompatible.
+
+Solver advice for singular systems:
+
+- **Coarsest level**: the AMG coarsest operator is singular too. A plain LU there (PETSc GAMG's default
+  `bjacobi` + `lu` with a shift) injects large constant components into the iterate and makes the true
+  residual erratic. Use a pseudo-inverse or a few smoother sweeps: PETSc `mg_coarse_pc_type: svd`, or
+  `mg_coarse_ksp_type: richardson` + `mg_coarse_pc_type: jacobi` + `mg_coarse_ksp_max_it: 8` (stays on the
+  GPU); hypre: `CycleRelaxType:3` set to a smoother (e.g. 18, l1-Jacobi) with `CycleNumSweeps:3` a few sweeps
+  instead of the default Gaussian elimination (`sma params hypre --grep "Cycle(Relax|NumSweeps)"`); MueLu:
+  `"coarse: type"` a smoother (e.g. `RELAXATION` / `CHEBYSHEV`) rather than a direct solver.
+- **PETSc `nullspace: constant`** (top-level deck key) attaches the constant vector as the null space AND the
+  transpose null space of A: KSP removes the constant from b and from the iterates. It is what PETSc needs
+  for an inconsistent b; `ksp_constant_null_space` alone (right null space only) can end with
+  `DIVERGED_INDEFINITE_PC` on such a b.
+- **CG on an inconsistent b** (one that was not projected) may grow the residual by orders of magnitude
+  before converging again (watch the residual history); MINRES / GMRES are robust there but cost more per
+  iteration.
 
 ## Block preconditioners (`split:`)
 
