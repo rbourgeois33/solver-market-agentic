@@ -1,0 +1,35 @@
+# Adastra MI300A (gfx942 APU in discrete mode, zen4 host) spack environment, rendered by `sma build` (step concretize) into
+# $SMA_WORK/env/spack.yaml. Same libraries and versions as the shared spack/spack.yaml.in, with the HIP backend:
+# +rocm amdgpu_target instead of +cuda cuda_arch; Kokkos Kernels gets the rocSPARSE + rocBLAS TPLs (the
+# counterpart of Trilinos +cusparse); no +wrapper (nvcc_wrapper is CUDA only: Kokkos compiles with hipcc).
+# Concretize on the login node (compute nodes have no internet): the host target is pinned below.
+spack:
+  include:
+  - @MACHINE_PACKAGES@
+  repos:
+    sma: @REPO_DIR@/spack/repo/spack_repo/sma
+  specs:
+  - hypre@3.2.1 +rocm amdgpu_target=@GPU_ARCH@ +mpi +gpu-aware-mpi +shared ~int64 ~fortran
+  - petsc@3.26.1 +rocm amdgpu_target=@GPU_ARCH@ +kokkos +mpi +shared ~fortran ~examples +hypre ~hdf5
+  - trilinos@17.3.0 +rocm amdgpu_target=@GPU_ARCH@ +kokkos +mpi +shared +float
+    +tpetra +belos +muelu +ifpack2 +amesos2 +thyra +stratimikos +teko +anasazi
+    ~sacado ~fortran ~zoltan ~zoltan2
+  - kokkos-kernels@5.2.2 +rocsparse +rocblas
+  packages:
+    all:
+      require:
+      - target=zen4
+      providers:
+        blas: [netlib-lapack]
+        lapack: [netlib-lapack]
+  concretizer:
+    unify: true
+    reuse: false
+  config:
+    install_tree:
+      root: @SMA_WORK@/install
+    build_stage:
+    - @STAGE_DIR@
+    source_cache: @SMA_WORK@/spack-user/source-cache
+    build_jobs: @BUILD_JOBS@
+  view: @SMA_WORK@/view
