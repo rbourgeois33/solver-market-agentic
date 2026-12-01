@@ -289,6 +289,21 @@ def _git_commit() -> str:
         return ""
 
 
+def history_summary(h: list | None, norm: str | None = None) -> str | None:
+    """One line about a residual history (relative norms, entry k = iteration k): length, final value,
+    the largest growth above the initial residual and non-monotone steps (e.g. CG on an inconsistent system)."""
+    if not h:
+        return None
+    s = f"{len(h) - 1} its, final {h[-1]:.1e}"
+    k = max(range(len(h)), key=lambda i: h[i])
+    if h[k] > 1.0:
+        s += f", grows to {h[k]:.1e} x r0 at it {k}"
+    ups = sum(1 for a, b in zip(h, h[1:]) if b > a)
+    if ups:
+        s += f", {ups} non-decreasing step(s)"
+    return s + (f" [{norm}]" if norm else "") + " (warm-up solve; full list: sma show)"
+
+
 def short(entry: dict, campaign: Campaign) -> dict:
     """Compact view printed to the agent after each run."""
     r = entry["result"]
@@ -312,7 +327,11 @@ def short(entry: dict, campaign: Campaign) -> dict:
                                             enumerate(zip(b.get("level_rows") or [], b.get("level_nnz") or []))]}
                              if b.get("levels", -1) > 0 else {"levels": "not reported by the library"})}
                          for b in r["blocks"]]
-    out["lib_log"] = f"runs/{entry['id']}/lib.log (library output; raise the library's verbosity in the deck for more)"
+    hs = history_summary(r.get("residual_history"), r.get("residual_history_norm"))
+    if hs:
+        out["residual_history"] = hs
+    out["lib_log"] = (f"runs/{entry['id']}/lib.log (library output; raise the library's verbosity in the deck "
+                      "for more; digest: sma log)")
     err = out.get("error")
     if err and len(err) > 1200:  # e.g. MueLu dumps all valid parameters; full text stays in result.json
         out["error"] = err[:500] + "\n[... truncated, see runs/<id>/result.json ...]\n" + err[-600:]

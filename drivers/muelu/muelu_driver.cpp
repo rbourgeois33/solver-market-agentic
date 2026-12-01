@@ -226,12 +226,27 @@ struct MueLuDriver {
       Kokkos::fence();
       // Belos keeps the problem; after resetting X it must recompute the initial residual.
       if (!problem->setProblem()) throw std::runtime_error("Belos setProblem failed");
+      auto os = Teuchos::rcp(new std::ostringstream);
+      if (i < 0) {  // warm-up (untimed; its solver is released after): status test output for the residual history
+        auto p = Teuchos::rcp(new Teuchos::ParameterList(*belos_params));
+        p->set("Verbosity", (int)(Belos::Errors + Belos::Warnings + Belos::StatusTestDetails));
+        p->set("Output Frequency", 1);
+        p->set("Output Stream", Teuchos::rcp_static_cast<std::ostream>(os));
+        solver->setParameters(p);
+      }
       solver->reset(Belos::Problem);
       double t0 = now();
       Belos::ReturnType ret = solver->solve();
       Kokkos::fence();
       double tv = now() - t0;
-      if (i < 0) return tv;
+      if (i < 0) {
+        std::string out = os->str();
+        fwrite(out.data(), 1, out.size(), stdout);  // into lib.log too
+        fflush(stdout);
+        st.residual_history = parse_belos_history(out);
+        st.residual_history_norm = "Belos convergence test (residual scaled as the test does)";
+        return tv;
+      }
       st.iters_all.push_back(solver->getNumIters());
       st.lib_converged = ret == Belos::Converged;
       st.relres_true.push_back(true_relres(hA, x_host(), hb));

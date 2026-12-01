@@ -28,8 +28,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <regex>
 #include <thread>
 #include <vector>
+
+#include <unistd.h>
 
 namespace sma {
 
@@ -309,8 +312,86 @@ struct RunStats {
   int levels = -1;
   std::vector<double> level_rows, level_nnz;  // per level, finest first (from the first timed solve)
   std::vector<BlockStats> blocks;              // block preconditioners: one entry per block
+  // Residual norms of the (untimed) warm-up solve, relative to the first one (||r_0|| = ||b||, x0 = 0):
+  // entry k is iteration k (entry 0 = 1). residual_history_norm says which norm the library monitored.
+  std::vector<double> residual_history;
+  std::string residual_history_norm;
   std::string error;
 };
+
+// ------------------------------------------------------------------ residual history helpers
+constexpr size_t RESIDUAL_HISTORY_MAX = 1000;  // entries kept in result.json
+
+inline void cap_history(std::vector<double>& h) {
+  if (h.size() > RESIDUAL_HISTORY_MAX) h.resize(RESIDUAL_HISTORY_MAX);
+}
+
+// Captures what the process writes on fd 1 (C stdio and std::cout) between start() and stop(); stop()
+// writes it back to stdout (so it still reaches lib.log) and returns it.
+class StdoutCapture {
+ public:
+  void start() {
+    fflush(stdout);
+    std::cout.flush();
+    tmp_ = tmpfile();
+    if (!tmp_) return;
+    saved_ = dup(1);
+    dup2(fileno(tmp_), 1);
+  }
+  std::string stop() {
+    if (!tmp_) return "";
+    fflush(stdout);
+    std::cout.flush();
+    dup2(saved_, 1);
+    close(saved_);
+    std::string s;
+    rewind(tmp_);
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, tmp_)) > 0) s.append(buf, n);
+    fclose(tmp_);
+    tmp_ = nullptr;
+    fwrite(s.data(), 1, s.size(), stdout);
+    fflush(stdout);
+    return s;
+  }
+
+ private:
+  FILE* tmp_ = nullptr;
+  int saved_ = -1;
+};
+
+// hypre Krylov tables printed with PrintLevel >= 2: "<iter> <norm> <conv.rate> [<norm/||b||>]" per line.
+// With the 4th column, it is the relative norm; else the norm is divided by bnorm.
+inline std::vector<double> parse_hypre_history(const std::string& text, double bnorm) {
+  static const std::regex row(R"(^\s*(\d+)\s+([-+0-9.eE]+|[-+]?nan|[-+]?inf)\s+([-+0-9.eE]+|[-+]?nan|[-+]?inf)(?:\s+([-+0-9.eE]+|[-+]?nan|[-+]?inf))?\s*$)");
+  std::vector<double> h{1.0};
+  std::istringstream in(text);
+  std::string line;
+  std::smatch mm;
+  while (std::getline(in, line)) {
+    if (!std::regex_match(line, mm, row)) continue;
+    size_t it = std::stoul(mm[1]);
+    double v = mm[4].matched ? std::atof(mm[4].str().c_str()) : std::atof(mm[2].str().c_str()) / (bnorm > 0 ? bnorm : 1);
+    if (it == 0) { h[0] = v; continue; }
+    if (it != h.size()) continue;  // tables of other solves (e.g. inner) would break the sequence: skip them
+    h.push_back(v);
+  }
+  if (h.size() == 1) h.clear();
+  cap_history(h);
+  return h;
+}
+
+// Belos StatusTestDetails output: one "residual [ 0 ] = <value> > <tol>" line per status check
+// (the value is the residual scaled as the convergence test does, relative by default).
+inline std::vector<double> parse_belos_history(const std::string& text) {
+  static const std::regex row(R"(residual \[ 0 \] = ([-+0-9.eE]+|[-+]?nan|[-+]?inf))");
+  std::vector<double> h;
+  for (std::sregex_iterator it(text.begin(), text.end(), row), end; it != end; ++it)
+    h.push_back(std::atof((*it)[1].str().c_str()));
+  cap_history(h);
+  return h;
+}
 
 inline void fill_result(Json& j, const Request& rq, const std::string& lib, const std::string& lib_version,
                         const RunStats& s, double tol) {
@@ -334,6 +415,8 @@ inline void fill_result(Json& j, const Request& rq, const std::string& lib, cons
   j.num("operator_complexity", s.op_complexity).num("grid_complexity", s.grid_complexity);
   j.integer("levels", s.levels);
   j.vec("level_rows", s.level_rows).vec("level_nnz", s.level_nnz);
+  if (!s.residual_history.empty())
+    j.vec("residual_history", s.residual_history).str("residual_history_norm", s.residual_history_norm);
   if (!s.blocks.empty()) {
     std::string a = "[";
     for (size_t i = 0; i < s.blocks.size(); ++i) {

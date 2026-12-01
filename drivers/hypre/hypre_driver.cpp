@@ -399,6 +399,8 @@ struct HypreDriver {
     std::unique_ptr<Krylov> k;
     HYPRE_Solver amg = nullptr;
     bool first = true;
+    int nsetup = 0;  // the first m.warmup setups are warm-up ones (their solve records the residual history)
+    const double bnorm = norm2(hb);
     auto release = [&] {
       if (amg) { HYPRE_BoomerAMGDestroy(amg); amg = nullptr; }
       bj.destroy();
@@ -427,6 +429,10 @@ struct HypreDriver {
         if (c.section == "precond_param") set_amg_param(amg, c.key, c.value);
         if (c.section == "block_param") set_amg_param(bj.amg[block_index[c.block]], c.key, c.value);
       }
+      if (nsetup++ < m.warmup) {  // warm-up: per-iteration norms printed (and parsed) for the residual history
+        k->set("PrintLevel", "2");
+        k->set("Logging", "1");
+      }
       if (bj.split.empty()) k->set_precond(amg);
       else k->set_precond((HYPRE_Solver)&bj, BlockJacobi::solve, BlockJacobi::setup);
       cudaDeviceSynchronize();
@@ -438,10 +444,16 @@ struct HypreDriver {
     auto solve = [&](int i) {
       zero_x();
       cudaDeviceSynchronize();
+      StdoutCapture cap;
+      if (i < 0) cap.start();
       double t0 = now();
       k->solve(A, b, x);
       cudaDeviceSynchronize();
       double tv = now() - t0;
+      if (i < 0) {
+        st.residual_history = parse_hypre_history(cap.stop(), bnorm);
+        st.residual_history_norm = "hypre Krylov norm (2-norm with TwoNorm 1)";
+      }
       if (i >= 0) {
         st.iters_all.push_back(k->iters());
         st.lib_converged = k->converged();
