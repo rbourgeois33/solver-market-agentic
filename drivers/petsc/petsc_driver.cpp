@@ -200,7 +200,7 @@ struct PetscDriver {
       double tv = now() - t0;
       if (i < 0) {
         const PetscReal* a = nullptr;
-        PetscCount na = 0;
+        PetscInt na = 0;
         if (KSPGetResidualHistory(ksp, &a, &na) == 0 && na > 0 && a[0] > 0) {
           st.residual_history.assign(a, a + na);
           for (double& v : st.residual_history) v /= a[0];
