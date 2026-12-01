@@ -231,6 +231,9 @@ struct MueLuDriver {
         auto p = Teuchos::rcp(new Teuchos::ParameterList(*belos_params));
         p->set("Verbosity", (int)(Belos::Errors + Belos::Warnings + Belos::StatusTestDetails));
         p->set("Output Frequency", 1);
+        // also "Output Style": only then is the status-test output rebuilt (the one built with the solver prints
+        // the Passed state only, i.e. just the last iteration)
+        p->set("Output Style", (int)Belos::General);
         p->set("Output Stream", Teuchos::rcp_static_cast<std::ostream>(os));
         solver->setParameters(p);
       }
