@@ -127,7 +127,12 @@ sma status --campaign $C             # budget used, best so far
 less $C/reasoning.md                 # the agent's hypotheses and conclusions
 ```
 
-- **Stop**: Ctrl-C in the tmux window. The agent and the worker job always stop with it.
+- **Stop**: Ctrl-C in the tmux window (or SIGTERM/SIGHUP), at any time, in stages:
+  1. stops the agent, lets the run in progress finish and journals it, gives the agent a short session
+     (`--summary-timeout`, default 600 s; it cannot run anything) to append a final summary to
+     `reasoning.md`, then stops the worker and writes `index.md`;
+  2. a second Ctrl-C abandons the run in progress (journaled, not charged) and the summary, and cleans up fast;
+  3. a third one exits at once (check `squeue --me`); the next `sma campaign DIR` journals what was left behind.
 - **Resume**: run the same `sma campaign DIR` command. The campaign's parameters are fixed in
   `DIR/campaign.json`, except `--budget`, which you may change (e.g. raise it to continue). An agent that
   wrote a `DONE` file has finished: delete it to continue.

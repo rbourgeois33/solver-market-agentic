@@ -14,6 +14,9 @@
 4. GPU worker on demand: started when a request is pending and no worker is alive; it exits after
    --idle-timeout without requests. Always stopped at the end, whatever the reason (also Ctrl-C,
    SIGTERM, errors).
+   Ctrl-C (or SIGTERM/SIGHUP) in stages: 1st = stop the agent, let the current run finish and journal
+   it, then a short summary session (--summary-timeout) and the normal end; 2nd = abandon the current run
+   (journaled, not charged) and the summary; 3rd = exit now. A resume journals any run left behind.
 5. Final outputs: report.png / report.md, best.yaml, index.md (links to everything).
 
 Agents: "claude" (Claude Code CLI, `claude -p`), or "cmd:TEMPLATE" for any other CLI agent, with
@@ -203,6 +206,69 @@ def finalize(c: Campaign, end_reason: str, sessions: list[dict], log) -> None:
     log(f"final outputs: {c.dir / 'index.md'}")
 
 
+# ------------------------------------------------------------------ staged Ctrl-C
+class Stopper:
+    """Ctrl-C / SIGTERM / SIGHUP, in stages. 1: stop the agent, let the current run finish and journal it, then
+    a summary session and the normal end. 2: abandon the current run (not charged), skip the summary, fast
+    cleanup. 3: exit now. The handler only counts (it never raises), so no cleanup step is cut in half; it
+    writes with os.write, as the terminal lock may be held by the interrupted code."""
+
+    MSG = {1: "stop requested: finishing the current run, then the agent's summary (Ctrl-C again: abandon)",
+           2: "abandoning the current run and the summary, cleaning up (Ctrl-C again: exit now)"}
+
+    def __init__(self, cdir: Path):
+        self.cdir, self.level, self.signum, self.evt = cdir, 0, None, threading.Event()
+
+    def install(self) -> None:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, self.handle)
+
+    def handle(self, signum, _frame) -> None:
+        self.level += 1
+        self.signum = signum
+        self.evt.set()
+        if self.level < 3:
+            os.write(2, f"\r\033[K*** {self.MSG[self.level]}\n".encode())
+            return
+        os.write(2, b"\r\033[K*** exiting now: the worker may still be queued or running (squeue --me); "
+                    b"the next `sma campaign DIR` recovers the campaign\n")
+        for f in ("ORCHESTRATED", "CLOSED"):
+            try:
+                (self.cdir / "queue" / f).unlink()
+            except OSError:
+                pass
+        os._exit(130)
+
+
+def kill_group(p: subprocess.Popen, grace: float = 10) -> None:
+    """Stops a process started with start_new_session=True and all its children."""
+    if p.poll() is not None:
+        return
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+        p.wait(timeout=grace)
+    except Exception:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait(timeout=grace)
+        except Exception:
+            pass
+
+
+def recover(c: Campaign, log) -> None:
+    """Runs submitted but never journaled (campaign killed while they ran): journaled now, with their result if
+    one was written, else as interrupted (not charged). Their requests are withdrawn."""
+    (c.dir / "queue" / "CLOSED").unlink(missing_ok=True)
+    for rid in c.pending_runs():
+        e = c.abandon(rid, "interrupted before completion (found at resume)")
+        log(f"recovered run {rid}: {'journaled with its result' if e.get('charged', True) else 'not charged'}")
+
+
+INTERRUPTED_NOTE = ("\n**The user interrupted the campaign.** Do not run anything (runs are refused now): read "
+                    "`reasoning.md` and `sma status`, append a short final summary to `reasoning.md` (what was "
+                    "tried, the best configuration, what you would try next), and stop.\n")
+
+
 # ------------------------------------------------------------------ main loop
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="sma campaign", description=__doc__, formatter_class=HelpFormatter)
@@ -220,6 +286,8 @@ def main(argv=None) -> int:
     ap.add_argument("--note", help="text added to the agent's prompt in every session (e.g. a target to beat); "
                                    "saved in DIR/note.md, so a resume keeps it")
     ap.add_argument("--max-sessions", type=int, default=20, help="max agent sessions")
+    ap.add_argument("--summary-timeout", type=int, default=600,
+                    help="after a Ctrl-C: max seconds of the agent's summary session (0 = no summary session)")
     ap.add_argument("--no-agent", action="store_true",
                     help="only create the campaign (or update its budget) and exit: run decks by hand with "
                          "`sma worker start` and `sma run`")
@@ -269,17 +337,82 @@ def main(argv=None) -> int:
                PATH=f"{REPO_DIR / 'bin'}:{os.environ.get('PATH', '')}")
     env.pop("SMA_ALLOW_REBUILD", None)
     keeper = WorkerKeeper(c, a.mode, a.worker_time, a.idle_timeout, not a.no_exclusive, log)
-    agent_proc: list[subprocess.Popen] = []
 
-    def on_signal(signum, _frame):
-        raise KeyboardInterrupt(f"signal {signum}")
-
-    signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGHUP, on_signal)
+    stopper = Stopper(cdir)
+    stopper.install()
 
     sessions, end_reason, idle_sessions = [], "max sessions reached", 0
     first = 1 + len(list(tdir.glob("session-*.prompt.md")))
+    next_n = first
+
+    def run_session(n: int, text: str, kill_level: int, deadline: float | None = None) -> dict:
+        """One agent session; stopped when the Ctrl-C stage reaches `kill_level` or at `deadline`."""
+        pfile = tdir / f"session-{n:02d}.prompt.md"
+        pfile.write_text(text)
+        before = c.used()
+        s = {"n": n, "start": time.time()}
+        with open(tdir / f"session-{n:02d}.jsonl", "w") as out, open(tdir / f"session-{n:02d}.err", "w") as err:
+            p = subprocess.Popen(agent_cmd(a.agent, a.model, pfile, sfile, cdir, add_dirs(cdir, system)), cwd=cdir,
+                                 env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL, start_new_session=True)
+            if a.agent == "claude":  # the status reads Claude Code's transcript
+                status.start_session(n, tdir / f"session-{n:02d}.jsonl")
+            try:
+                while p.poll() is None:
+                    if stopper.level >= kill_level or (deadline and time.time() > deadline):
+                        kill_group(p)
+                        break
+                    stopper.evt.wait(0.5)
+            finally:
+                kill_group(p)
+                status.end_session()
+            s["rc"] = p.returncode
+        s["end"], s["new_runs"] = time.time(), c.used() - before
+        return s
+
+    def shutdown(interrupted: bool) -> None:
+        """Ends the campaign whatever the reason; each step runs even if an earlier one failed."""
+        q = cdir / "queue"
+        q.mkdir(exist_ok=True)
+        (q / "CLOSED").touch()  # `sma run` refuses new runs from now on
+        try:  # runs whose `sma run` was killed with the agent: wait for them (stage 1) or abandon them (stage 2)
+            for rid in c.pending_runs():
+                res = None
+                if stopper.level < 2:
+                    log(f"waiting for run {rid} ({c.inflight(rid)}); Ctrl-C again to abandon it")
+                    res = c.wait(rid, c.pending_timeout(rid), stop=lambda: stopper.level >= 2)
+                e = c.abandon(rid, "abandoned by user (Ctrl-C)") if res is None else c.record(rid, res)
+                log(f"run {rid}: " + ("abandoned, not charged" if res is None else
+                                      f"journaled ({'valid' if e['valid'] else 'not valid'})"))
+        except Exception as e:
+            log(f"pending runs: {e}")
+        if interrupted and stopper.level < 2 and a.summary_timeout > 0:
+            try:
+                log(f"session {next_n}: summary after the interruption (max {a.summary_timeout} s; "
+                    "Ctrl-C again to skip)")
+                s = run_session(next_n, prompt(c, a.mode, next_n) + INTERRUPTED_NOTE, kill_level=2,
+                                deadline=time.time() + a.summary_timeout)
+                s["summary_only"] = True
+                sessions.append(s)
+                log(f"session {next_n} end: rc {s['rc']}")
+            except Exception as e:
+                log(f"summary session failed: {e}")
+        keeper.stop_evt.set()
+        status.stop_evt.set()
+        status.end_session()
+        (q / "ORCHESTRATED").unlink(missing_ok=True)
+        try:
+            log(f"worker stop: {control.stop(cdir, grace=60 if stopper.level < 2 else 5)}")
+        except BaseException as e:
+            log(f"worker stop failed: {e} -- check squeue/scancel by hand")
+        (q / "CLOSED").unlink(missing_ok=True)
+        try:
+            finalize(c, end_reason, sessions, log)
+        except Exception as e:
+            log(f"finalize failed: {e}")
+        log(f"end: {end_reason}")
+
     (cdir / "queue").mkdir(exist_ok=True)
+    recover(c, log)
     (cdir / "queue" / "ORCHESTRATED").touch()
     keeper.start()
     status.start()
@@ -288,33 +421,27 @@ def main(argv=None) -> int:
     if a.agent != "claude":
         log("WARNING: the agent's permissions (.claude/settings.json: read-only record, allowed commands) are "
             "Claude Code settings; a cmd: agent runs with your full user rights and could edit the record")
+    interrupted = False
     try:
         for n in range(first, first + a.max_sessions):
+            if stopper.level:
+                break
             if (cdir / "DONE").exists():
                 end_reason = "agent wrote DONE"
                 break
             summary_only = c.remaining() <= 0
-            pfile = tdir / f"session-{n:02d}.prompt.md"
             text = prompt(c, a.mode, n)
             if summary_only:
                 text += ("\n**The budget is exhausted.** Do not run anything: write the final summary in "
                          "`reasoning.md` and stop.\n")
-            pfile.write_text(text)
-            before = c.used()
-            s = {"n": n, "start": time.time(), "summary_only": summary_only}
-            log(f"session {n} start (budget used {before}/{c.params['budget']})")
-            with open(tdir / f"session-{n:02d}.jsonl", "w") as out, open(tdir / f"session-{n:02d}.err", "w") as err:
-                p = subprocess.Popen(agent_cmd(a.agent, a.model, pfile, sfile, cdir, add_dirs(cdir, system)), cwd=cdir, env=env,
-                                     stdout=out, stderr=err, stdin=subprocess.DEVNULL, start_new_session=True)
-                agent_proc[:] = [p]
-                if a.agent == "claude":  # the status reads Claude Code's transcript
-                    status.start_session(n, tdir / f"session-{n:02d}.jsonl")
-                s["rc"] = p.wait()
-                status.end_session()
-                agent_proc.clear()
-            s["end"], s["new_runs"] = time.time(), c.used() - before
+            log(f"session {n} start (budget used {c.used()}/{c.params['budget']})")
+            s = run_session(n, text, kill_level=1)
+            s["summary_only"] = summary_only
+            next_n = n + 1
             sessions.append(s)
             log(f"session {n} end: rc {s['rc']}, {s['new_runs']} new runs, used {c.used()}/{c.params['budget']}")
+            if stopper.level:
+                break
             if summary_only:
                 end_reason = "budget exhausted"
                 break
@@ -328,29 +455,15 @@ def main(argv=None) -> int:
             if c.remaining() <= 0 and "Final summary" in (cdir / "reasoning.md").read_text():
                 end_reason = "budget exhausted"
                 break
-    except KeyboardInterrupt as e:
-        end_reason = f"interrupted ({e})"
+    except Exception as e:
+        end_reason = f"error: {e!r}"
         log(end_reason)
     finally:
-        for p in agent_proc:  # agent still running (interrupted): stop it and its children
-            try:
-                os.killpg(p.pid, signal.SIGTERM)
-                p.wait(timeout=30)
-            except Exception:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except Exception:
-                    pass
-        keeper.stop_evt.set()
-        status.stop_evt.set()
-        status.end_session()
-        (cdir / "queue" / "ORCHESTRATED").unlink(missing_ok=True)
-        try:
-            log(f"worker stop: {control.stop(cdir)}")
-        except BaseException as e:
-            log(f"worker stop failed: {e} -- check squeue/scancel by hand")
-        finalize(c, end_reason, sessions, log)
-        log(f"end: {end_reason}")
+        if stopper.level:
+            interrupted = True
+            end_reason = f"interrupted by user (signal {stopper.signum})"
+            log(end_reason)
+        shutdown(interrupted)
     return 0
 
 

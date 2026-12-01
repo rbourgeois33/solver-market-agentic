@@ -154,11 +154,17 @@ class Campaign:
         # worker, which never runs two timings concurrently.
         with open(self.dir / ".lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            return self._submit_and_wait(deck_path, why, timeout, poll)
+            rid = self.submit(deck_path, why, timeout)
+            return self.record(rid, self.wait(rid, timeout, poll))
 
-    def _submit_and_wait(self, deck_path: str, why: str, timeout: float, poll: float) -> dict:
+    def submit(self, deck_path: str, why: str, timeout: float = 900) -> str:
+        """Checks the deck, writes runs/<id>/ and the worker request. runs/<id>/pending.json holds the partial
+        journal entry until `record`: whoever finds it (this process, the orchestrator on Ctrl-C, a resume)
+        can complete the run."""
         if not why or len(why.strip()) < 10:
             raise SystemExit("--why is too short: state the hypothesis this configuration tests (one sentence)")
+        if (self.dir / "queue" / "CLOSED").exists():
+            raise SystemExit("the campaign is stopping: no new runs (no budget used)")
         d = deckmod.load(deck_path, self.nrows())
         self.check_deck(d)
         if self.remaining() <= 0:
@@ -172,41 +178,55 @@ class Campaign:
             shutil.rmtree(rdir)
             raise
         (rdir / "deck.yaml").write_text(Path(deck_path).read_text())
+        entry = {"id": rid, "submitted": time.time(), "why": why.strip(), "deck_file": Path(deck_path).name, "deck": d}
+        (rdir / "pending.json").write_text(json.dumps({"entry": entry, "timeout": timeout}) + "\n")
         q = self.dir / "queue"
         (q / "requests").mkdir(parents=True, exist_ok=True)
-        result_path = rdir / "result.json"
-        lines = {"id": rid, "out": str(result_path), "tol": self.params["tol"],
+        lines = {"id": rid, "out": str(rdir / "result.json"), "tol": self.params["tol"],
                  "setup_repeats": self.params["setup_repeats"], "solve_repeats": self.params["solve_repeats"],
                  "warmup": self.params["warmup"],
                  "timeout": int(timeout), **fields}
         tmp = q / "requests" / f".{rid}.tmp"
         tmp.write_text("".join(f"{k} {v}\n" for k, v in lines.items()))
         os.replace(tmp, q / "requests" / f"{rid}.req")
-        # Budget: a configuration that ran counts even if it fails (diverges, crashes, times out);
-        # infrastructure failures (infra_error) do not.
-        entry = {"id": rid, "submitted": time.time(), "why": why.strip(), "deck_file": Path(deck_path).name, "deck": d}
+        return rid
+
+    def wait(self, rid: str, timeout: float = 900, poll: float = 2.0, stop=None) -> dict | None:
+        """Result of run `rid` (an infra_error result if the worker is down or does not answer). `stop`: a
+        callable polled each time; when it returns True, gives up and returns None."""
+        q = self.dir / "queue"
         hb = q / "heartbeat.json"
         req = q / "requests" / f"{rid}.req"
+        result_path = self.dir / "runs" / rid / "result.json"
         # Under `sma campaign` (queue/ORCHESTRATED exists) the orchestrator starts a worker when a
         # request is pending: wait for it (Slurm queue time included); the timeout counts from pickup.
         orchestrated = (q / "ORCHESTRATED").exists()
         t_end = time.time() + timeout + 120
         while not result_path.exists():
+            if stop is not None and stop():
+                return None
             if orchestrated and req.exists():
                 t_end = time.time() + timeout + 120
                 if not (q / "ORCHESTRATED").exists():
                     orchestrated = False
             elif time.time() > t_end:
-                res = {"id": rid, "converged": False, "infra_error": True,
-                       "error": "no result: worker down or request timed out"}
-                break
+                return {"id": rid, "converged": False, "infra_error": True,
+                        "error": "no result: worker down or request timed out"}
             if (not orchestrated and hb.exists() and json.loads(hb.read_text()).get("state") == "exited"):
-                res = {"id": rid, "converged": False, "infra_error": True,
-                       "error": "worker exited (start it with sma worker start)"}
-                break
+                return {"id": rid, "converged": False, "infra_error": True,
+                        "error": "worker exited (start it with sma worker start)"}
             time.sleep(poll)
-        else:
-            res = json.loads(result_path.read_text())
+        return json.loads(result_path.read_text())
+
+    def record(self, rid: str, res: dict) -> dict:
+        """Journals run `rid` with result `res` (once: a run already journaled is returned as is)."""
+        for e in self.journal():
+            if e["id"] == rid:
+                return e
+        pfile = self.dir / "runs" / rid / "pending.json"
+        entry = json.loads(pfile.read_text())["entry"]
+        # Budget: a configuration that ran counts even if it fails (diverges, crashes, times out);
+        # infrastructure failures (infra_error) do not.
         entry["result"] = res
         entry["charged"] = not res.get("infra_error", False)
         entry["cost"] = self.cost(res)
@@ -226,7 +246,34 @@ class Campaign:
         entry["stack"] = read_stack()  # versions + spack hashes of the libraries and CUDA toolkit (sma build)
         with open(self.dir / "journal.jsonl", "a") as f:
             f.write(json.dumps(entry) + "\n")
+        pfile.unlink(missing_ok=True)
         return entry
+
+    # ------------------------------------------------------------ interrupted runs
+    def pending_runs(self) -> list[str]:
+        """Submitted runs not journaled yet (their `sma run` was killed, or is still waiting)."""
+        done = {e["id"] for e in self.journal()}
+        runs = self.dir / "runs"
+        return sorted(p.parent.name for p in runs.glob("*/pending.json") if p.parent.name not in done) \
+            if runs.exists() else []
+
+    def pending_timeout(self, rid: str) -> float:
+        return json.loads((self.dir / "runs" / rid / "pending.json").read_text()).get("timeout", 900)
+
+    def inflight(self, rid: str) -> str:
+        """queued (request not picked up yet) | running | done (result written)."""
+        if (self.dir / "runs" / rid / "result.json").exists():
+            return "done"
+        return "queued" if (self.dir / "queue" / "requests" / f"{rid}.req").exists() else "running"
+
+    def abandon(self, rid: str, reason: str) -> dict:
+        """Withdraws run `rid` (its request, if not picked up yet) and journals it as not charged. A result
+        already written is journaled instead."""
+        (self.dir / "queue" / "requests" / f"{rid}.req").unlink(missing_ok=True)
+        rp = self.dir / "runs" / rid / "result.json"
+        if rp.exists():
+            return self.record(rid, json.loads(rp.read_text()))
+        return self.record(rid, {"id": rid, "converged": False, "infra_error": True, "error": reason})
 
 
 def _git_commit() -> str:

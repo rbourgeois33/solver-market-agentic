@@ -218,7 +218,10 @@ def main(argv=None):
                 time.sleep(1.0)
                 continue
             req = reqs[0]
-            kv = read_kv(req)
+            try:
+                kv = read_kv(req)
+            except FileNotFoundError:  # withdrawn by the campaign (abandoned on Ctrl-C) before pickup
+                continue
             lib, out = kv.get("lib"), Path(kv["out"])
             state = f"running {req.stem} ({lib})"
             heartbeat()
@@ -258,7 +261,10 @@ def main(argv=None):
             except Exception as e:
                 write_json(out, {"id": kv.get("id", req.stem), "lib": lib, "converged": False,
                                  "error": str(e), "infra_error": isinstance(e, InfraError)})
-            os.replace(req, queue / "done" / req.name)
+            try:
+                os.replace(req, queue / "done" / req.name)
+            except FileNotFoundError:  # withdrawn while it ran (the campaign abandoned it): nothing to move
+                pass
             last_activity = time.time()
             state = "idle"
     finally:
