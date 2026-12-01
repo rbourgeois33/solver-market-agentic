@@ -187,6 +187,7 @@ def convert(matrix: str, rhs: str, out: str, force: bool = False) -> dict:
     t0 = time.perf_counter()
     write_csr(out_dir / "A.csr", A)
     write_vec(out_dir / "b.vec", b)
+    (out_dir / "b.orig.vec").unlink(missing_ok=True)  # left by an earlier rhs projection (sma.analyze.project_rhs)
     t_write = time.perf_counter() - t0
     t0 = time.perf_counter()
     A2 = read_csr(out_dir / "A.csr", mmap=False)

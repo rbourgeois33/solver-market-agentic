@@ -13,7 +13,7 @@ import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
-from .csr_io import read_csr
+from .csr_io import read_csr, read_vec, write_vec
 
 
 def _stats(x: np.ndarray) -> dict:
@@ -88,6 +88,48 @@ def row_sums(A: sp.csr_matrix) -> dict:
     }
 
 
+# A row or column whose |sum| / sum|a| is below this counts as summing to zero (for the null-space decision).
+ZERO_SUM_REL = 1e-10
+# b is projected when its component in the (constant) left null space is above this fraction of ||b||.
+PROJECT_MIN_FLOOR = 1e-12
+
+
+def col_sums_zero(A: sp.csr_matrix) -> tuple[bool, float]:
+    """(all column sums ~0, max relative column sum): 1^T A = 0, i.e. constants span the LEFT null space."""
+    rel = _rel_row_sum(A.T.tocsr())
+    return bool(rel.size and rel.max() < ZERO_SUM_REL), float(rel.max()) if rel.size else 0.0
+
+
+def rhs_compat(A: sp.csr_matrix, b: np.ndarray) -> dict:
+    """Compatibility of b with a singular A whose null space is the constant vector.
+
+    For A with all row sums 0 (A 1 = 0) the right null space contains the constants; the attainable
+    ||b - A x|| / ||b|| is bounded below by the component of b in the LEFT null space. That is the
+    constant vector when the column sums are 0 too (e.g. A symmetric): floor = |sum b| / (sqrt(n) ||b||).
+    """
+    n = b.size
+    nb = float(np.linalg.norm(b))
+    rel_row = _rel_row_sum(A)
+    rows_zero = bool(rel_row.size and rel_row.max() < ZERO_SUM_REL)
+    r = {"norm": nb, "sum": float(np.sum(b)), "zero_row_sums_all": rows_zero,
+         "max_rel_row_sum": float(rel_row.max()) if rel_row.size else 0.0}
+    if not rows_zero:
+        r["left_nullspace"] = None
+        return r
+    cols_zero, max_col = col_sums_zero(A)
+    r.update(zero_col_sums_all=cols_zero, max_rel_col_sum=max_col)
+    if cols_zero:
+        floor = abs(float(np.sum(b))) / (np.sqrt(n) * nb) if nb > 0 else 0.0
+        r.update(left_nullspace="constant", constant_component=floor, relres_floor=floor,
+                 note="relres_floor: no x reaches ||b - A x|| / ||b|| below it (b's component in the "
+                      "left null space of A)")
+    else:
+        r.update(left_nullspace="unknown",
+                 note="all row sums are 0 (A is singular) but the column sums are not: the left null space is "
+                      "not the constant vector, so b may be incompatible and the attainable relres is unknown")
+    return r
+
+
 def structure(A: sp.csr_matrix) -> dict:
     nnz_row = np.diff(A.indptr)
     C = A.tocoo()
@@ -134,7 +176,7 @@ def block_size(A: sp.csr_matrix, candidates=range(2, 9)) -> dict:
 # Contiguous row blocks (e.g. two fields numbered one after the other). Application-agnostic:
 # blocks get generic names b0, b1, ...; a deck names its own split (`split:`), see docs/decks.md.
 
-ANALYSIS_VERSION = 3   # 3: detectors renamed nnz_per_row / multi_feature
+ANALYSIS_VERSION = 4   # 3: detectors renamed nnz_per_row / multi_feature; 4: rhs section (b compatibility)
 _BLOCK_MIN_FRAC = 0.02      # a block has at least 2% of the rows (grid-edge rows are not a field)
 _SEG_MIN_GAIN = 0.2         # a change point must remove at least 20% of the feature's total variance
 _SEG_MAX_BLOCKS = 4
@@ -375,8 +417,22 @@ def hints(r: dict) -> list[str]:
         h.append(f"{zs}/{n} rows have zero row sum: constant vector is (near) null space; "
                  "default AMG near-null-space (constant) is appropriate")
         if zs == n:
-            h.append("ALL rows sum to zero: matrix is singular (pure Neumann). The rhs must be "
-                     "compatible; consider a null-space projection")
+            h.append("ALL rows sum to zero: matrix is singular (pure Neumann). The coarsest AMG level is singular "
+                     "too: solve it with a pseudo-inverse or a few smoother sweeps rather than a plain LU "
+                     "(see docs/decks.md, 'Singular systems')")
+    rh = r.get("rhs") or {}
+    pj = rh.get("projected")
+    if pj:
+        h.append(f"b was projected onto range(A) at prepare time (its constant component was "
+                 f"{pj['floor_before']:.2e}*||b||, an attainable-relres floor): b.vec is the projected rhs and "
+                 f"validity is measured against it; the original is b.orig.vec")
+    elif rh.get("left_nullspace") == "constant" and rh.get("relres_floor", 0) > PROJECT_MIN_FLOOR:
+        h.append(f"b is INCOMPATIBLE: its constant component is {rh['relres_floor']:.2e}*||b||, so no solver "
+                 f"reaches a true relres below that (re-prepare without --no-project-rhs to project b)")
+    elif rh.get("left_nullspace") == "unknown":
+        h.append("singular A (zero row sums) with nonzero column sums: b may be incompatible and the left "
+                 "null space is unknown; an invalid run with a converged library residual may mean an "
+                 "attainable-relres floor above tol")
     if dg["rows_with_only_diagonal"]:
         h.append(f"{dg['rows_with_only_diagonal']} rows with only a diagonal entry (Dirichlet-like)")
     if r["block_size"]["candidates_consistent"]:
@@ -400,7 +456,7 @@ def hints(r: dict) -> list[str]:
     return h
 
 
-def analyze(csr_path: str, eigs: bool = False) -> dict:
+def analyze(csr_path: str, eigs: bool = False, b_path: str | None = None) -> dict:
     t0 = time.perf_counter()
     A = read_csr(csr_path, mmap=False)
     t_read = time.perf_counter() - t0
@@ -412,6 +468,12 @@ def analyze(csr_path: str, eigs: bool = False) -> dict:
     r["row_sums"] = row_sums(A)
     r["block_size"] = block_size(A)
     r["blocks"] = blocks(A)
+    if b_path and Path(b_path).exists():
+        r["rhs"] = rhs_compat(A, read_vec(b_path))
+        sysj = Path(b_path).with_name("system.json")
+        meta = json.loads(sysj.read_text()) if sysj.exists() else {}
+        if meta.get("rhs_projection"):
+            r["rhs"]["projected"] = meta["rhs_projection"]
     if eigs:
         r["eigen_estimates"] = eig_estimates(A, r["symmetry"]["numerically_symmetric"])
     r["hints"] = hints(r)
@@ -439,29 +501,92 @@ def summary(r: dict) -> str:
                          + f", cross {dd['cross_fraction_of_offdiag']:.1%}")
     if "eigen_estimates" in r:
         lines.append(f"eigs: {json.dumps(r['eigen_estimates'])}")
+    rh = r.get("rhs") or {}
+    if rh.get("left_nullspace"):
+        lines.append(f"rhs: left null space {rh['left_nullspace']}"
+                     + (f", relres floor {rh['relres_floor']:.2e}" if "relres_floor" in rh else "")
+                     + (" (b projected at prepare)" if rh.get("projected") else ""))
     lines.append("hints:")
     lines += [f"  - {h}" for h in r["hints"]]
     return "\n".join(lines)
 
 
 def analyze_system(csr: Path, eigs: bool = False, force: bool = False) -> dict:
-    """analysis.json next to A.csr: computed, or reused when it matches this A.csr (sha256) and version."""
+    """analysis.json next to A.csr: computed, or reused when it matches this A.csr and b.vec (sha256) and version."""
     from .convert import sha256
     out = csr.with_name("analysis.json")
+    bvec = csr.with_name("b.vec")
     h = sha256(csr)
+    hb = sha256(bvec) if bvec.exists() else None
     old = json.loads(out.read_text()) if out.exists() else None
-    if (not force and old and old.get("csr_sha256") == h and old.get("analysis_version", 1) >= ANALYSIS_VERSION
-            and ("eigen_estimates" in old or not eigs)):
+    if (not force and old and old.get("csr_sha256") == h and old.get("b_sha256") == hb
+            and old.get("analysis_version", 1) >= ANALYSIS_VERSION and ("eigen_estimates" in old or not eigs)):
         return old
-    r = analyze(str(csr), eigs=eigs)
+    r = analyze(str(csr), eigs=eigs, b_path=str(bvec) if hb else None)
     r["csr_sha256"] = h
+    r["b_sha256"] = hb
     out.write_text(json.dumps(r, indent=2) + "\n")
     return r
 
 
-def prepare(matrix: str, rhs: str, out: str, eigs: bool = False, force: bool = False) -> dict:
+def project_rhs(out_dir: Path) -> dict | None:
+    """Project b onto range(A) when A is singular with the constant vector as left AND right null space
+    (all row and column sums ~0) and b has a constant component above PROJECT_MIN_FLOOR.
+
+    b.vec becomes b - mean(b); the original is kept as b.orig.vec; system.json records rhs_projection
+    (and the checksums of both files). Idempotent: does nothing when system.json already records it.
+    Returns a dict describing what happened (warning text included) or None if nothing applies.
+    """
+    from .convert import sha256
+    sysj = out_dir / "system.json"
+    meta = json.loads(sysj.read_text())
+    if meta.get("rhs_projection"):
+        return {"projected": True, "already": True, **meta["rhs_projection"]}
+    A = read_csr(out_dir / "A.csr", mmap=False)
+    b = read_vec(out_dir / "b.vec")
+    c = rhs_compat(A, b)
+    if c.get("left_nullspace") == "unknown":
+        return {"projected": False, "warning": "A is singular (all row sums ~0) but its column sums are not: "
+                "the left null space is unknown, b was NOT projected; b may be incompatible (an attainable "
+                "relres floor above tol)."}
+    floor = c.get("relres_floor")
+    if c.get("left_nullspace") != "constant" or floor is None or floor <= PROJECT_MIN_FLOOR:
+        return None
+    bp = b - np.mean(b)
+    nbp = float(np.linalg.norm(bp))
+    if nbp <= 1e-12 * c["norm"]:
+        return {"projected": False, "warning": "b is (almost) entirely in the null space of A (constant b on a "
+                "singular A): its projection is zero, so b was NOT projected and no meaningful solve exists."}
+    floor_after = abs(float(np.sum(bp))) / (np.sqrt(bp.size) * nbp)
+    write_vec(out_dir / "b.orig.vec", b)
+    write_vec(out_dir / "b.vec", bp)
+    proj = {"method": "constant", "floor_before": floor, "floor_after": floor_after,
+            "norm_before": c["norm"], "norm_after": nbp, "original": "b.orig.vec"}
+    meta["rhs_projection"] = proj
+    meta.setdefault("sha256", {})
+    meta["sha256"]["b.vec"] = sha256(out_dir / "b.vec")
+    meta["sha256"]["b.orig.vec"] = sha256(out_dir / "b.orig.vec")
+    sysj.write_text(json.dumps(meta, indent=2) + "\n")
+    return {"projected": True, **proj,
+            "warning": f"b is incompatible with the singular A (constant component {floor:.2e}*||b||: no solver "
+                       f"could reach a true relres below it). b.vec is now b - mean(b) (floor {floor_after:.1e}); "
+                       f"the original is kept as b.orig.vec. Re-prepare with --no-project-rhs --force to undo."}
+
+
+def _banner(text: str) -> str:
+    bar = "!" * 100
+    return f"{bar}\nWARNING: {text}\n{bar}"
+
+
+def prepare(matrix: str, rhs: str, out: str, eigs: bool = False, force: bool = False,
+            project: bool = True) -> dict:
     """A system directory from a matrix file: convert (A.csr, b.vec, system.json) + analyze (analysis.json).
-    Both steps are skipped when already done from the same sources."""
+    Both steps are skipped when already done from the same sources. With project (default), an incompatible
+    b on a singular A with a constant null space is projected onto range(A) (see project_rhs), loudly."""
     from .convert import convert
     meta = convert(matrix, rhs, out, force)
-    return {"system": meta, "analysis": analyze_system(Path(out) / "A.csr", eigs, force)}
+    proj = project_rhs(Path(out)) if project else None
+    if proj and proj.get("warning") and not proj.get("already"):
+        print(_banner(proj["warning"]), flush=True)
+    meta = json.loads((Path(out) / "system.json").read_text()) | ({"skipped": meta["skipped"]} if "skipped" in meta else {})
+    return {"system": meta, "analysis": analyze_system(Path(out) / "A.csr", eigs, force), "rhs_projection": proj}

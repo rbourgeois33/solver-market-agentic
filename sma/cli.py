@@ -13,6 +13,10 @@ The toolbox (what the agent uses; you can use it by hand too):
   gpu-check DECK       GPU status of every value of a deck (no run)
   split-stats SYSTEM   exact statistics of a split into contiguous row blocks
   shell 'SCRIPT'       a shell script confined to the campaign's decks/ and work/
+  derive BASE NEW      a deck from another one, key by key (--set/--unset/--sweep), validated
+  runs                 one line per run (cost, iterations, relres, reason, why)
+  show RUN [RUN2]      one run in detail (per-solve times, residual history, deck), or two compared
+  log RUN              digest of the run's library output (log_view, ksp_view, monitor, hypre, MueLu)
 Every command has --help.
 """
 import argparse
@@ -26,7 +30,7 @@ def cmd_prepare(a):
     from . import slurm
     if a.mode == "local":
         from .analyze import prepare, summary
-        r = prepare(a.matrix, a.rhs, a.out, a.eigs, a.force)
+        r = prepare(a.matrix, a.rhs, a.out, a.eigs, a.force, project=not a.no_project_rhs)
         print(json.dumps({k: v for k, v in r["system"].items() if k != "timings_s"}, indent=1))
         print(summary(r["analysis"]))
         print(f"system ready: {Path(a.out).resolve()}")
@@ -35,7 +39,8 @@ def cmd_prepare(a):
     matrix = a.matrix if SYNTHETIC.match(a.matrix) else str(Path(a.matrix).resolve())
     cmd = ["sma", "prepare", matrix, "--out", str(Path(a.out).resolve()),
            "--rhs", a.rhs if a.rhs in ("ones", "zeros") else str(Path(a.rhs).resolve()), "--mode", "local",
-           *(["--eigs"] if a.eigs else []), *(["--force"] if a.force else [])]
+           *(["--eigs"] if a.eigs else []), *(["--force"] if a.force else []),
+           *(["--no-project-rhs"] if a.no_project_rhs else [])]
     return slurm.run_and_wait(a.on, cmd, f"sma-prepare-{Path(a.out).name}", slurm.job_options(a))
 
 
@@ -130,6 +135,44 @@ def cmd_shell(a):
     return run(_campaign(a).dir, a.script, a.timeout)
 
 
+def _campaign_dir_opt(a) -> Path | None:
+    c = getattr(a, "campaign", None) or os.environ.get("SMA_CAMPAIGN")
+    if c:
+        return Path(c)
+    return Path.cwd() if (Path.cwd() / "campaign.json").exists() else None
+
+
+def cmd_derive(a):
+    from .deck import DeckError
+    from .tools import derive
+    cdir = _campaign_dir_opt(a)
+    try:
+        print(derive(a.base, a.out, a.set or [], a.unset or [], a.sweep or [], a.comment,
+                     cdir / "decks" if cdir else None, a.force))
+    except DeckError as e:
+        raise SystemExit(f"derive: {e}")
+
+
+def cmd_runs(a):
+    from .tools import runs_table
+    print(runs_table(_campaign(a).journal(), a.sort, a.valid, a.lib, a.grep))
+
+
+def cmd_show(a):
+    from .tools import compare_runs, find_run, show_run
+    c = _campaign(a)
+    j = c.journal()
+    e = find_run(j, a.run)
+    print(compare_runs(c.dir, e, find_run(j, a.run2)) if a.run2 else show_run(c.dir, e))
+
+
+def cmd_log(a):
+    from .tools import find_run, log_digest
+    c = _campaign(a)
+    e = find_run(c.journal(), a.run)
+    print(log_digest(c.dir / "runs" / e["id"] / "lib.log", a.top))
+
+
 def cmd_gpu_check(a):
     from . import deck as deckmod
     from .gpu import classify, is_refused
@@ -168,6 +211,10 @@ def main(argv=None):
     s.add_argument("--rhs", default="ones", help="ones | zeros | file (.mtx, PETSc binary, .vec)")
     s.add_argument("--eigs", action="store_true", help="also Lanczos eigenvalue estimates (slower)")
     s.add_argument("--force", action="store_true", help="redo even if the directory holds this system")
+    s.add_argument("--no-project-rhs", action="store_true",
+                   help="keep b as given even when it is incompatible with a singular A (by default, b is "
+                        "projected onto range(A) when the constant vector spans both null spaces, with a warning; "
+                        "the original is kept as b.orig.vec)")
     s.add_argument("--mode", **mode)
     slurm.add_job_args(s, "the conversion + analysis job")
     s.set_defaults(func=cmd_prepare)
@@ -232,6 +279,48 @@ def main(argv=None):
     s.add_argument("deck")
     s.add_argument("--campaign", help="campaign, for k (host setup is refused when k > 0); default k = 0")
     s.set_defaults(func=cmd_gpu_check)
+
+    s = sub.add_parser("derive", help="a deck from another one, key by key (YAML-aware, validated; no budget)",
+                       description="Write NEW from BASE with keys set / removed. A bare KEY is replaced where it "
+                                   "already is in BASE; a new key goes to its section (PETSc: ksp_* -> solver_params, "
+                                   "mat_*/vec_* -> backend_params, else precond_params; hypre / MueLu: from the "
+                                   "catalogue). SECTION.KEY (solver_params, precond_params, backend_params, split, "
+                                   "blocks.<name>) forces the place. Values use YAML syntax; an empty value is a "
+                                   "PETSc flag (log_view=). Examples: sma derive decks/p14.yaml decks/p21.yaml "
+                                   "--set mg_levels_ksp_max_it=2 --set ksp_rtol=9e-5 --unset log_view;  "
+                                   "sma derive decks/p14.yaml --sweep pc_gamg_threshold 0 0.01 0.02 "
+                                   "(writes decks/p14_pc_gamg_threshold0.yaml, ...; NEW may be a pattern with {v}, "
+                                   "{stem}, {i}).")
+    s.add_argument("base")
+    s.add_argument("out", nargs="?", help="output deck (relative names go next to BASE); with --sweep a pattern")
+    s.add_argument("--set", action="append", metavar="KEY=VALUE")
+    s.add_argument("--unset", action="append", metavar="KEY")
+    s.add_argument("--sweep", action="append", nargs="+", metavar=("KEY", "VALUE"),
+                   help="one deck per value (several --sweep: every combination)")
+    s.add_argument("--comment", help="the deck's comment: field")
+    s.add_argument("--force", action="store_true", help="overwrite an existing deck")
+    s.add_argument("--campaign")
+    s.set_defaults(func=cmd_derive)
+
+    s = sub.add_parser("runs", help="one line per run of the campaign (no budget)")
+    s.add_argument("--sort", choices=["time", "cost"], default="time", help="time: in run order; cost: best first")
+    s.add_argument("--valid", action="store_true", help="valid runs only")
+    s.add_argument("--lib", choices=LIBS)
+    s.add_argument("--grep", help="regex on deck name, why and deck content")
+    s.add_argument("--campaign")
+    s.set_defaults(func=cmd_runs)
+
+    s = sub.add_parser("show", help="one run in detail, or two runs compared (no budget)")
+    s.add_argument("run", help="run id, id fragment (e.g. 0472c1), deck name (its latest run), best or last")
+    s.add_argument("run2", nargs="?", help="a second run: side-by-side metrics and the deck changes")
+    s.add_argument("--campaign")
+    s.set_defaults(func=cmd_show)
+
+    s = sub.add_parser("log", help="digest of a run's library output, runs/<id>/lib.log (no budget)")
+    s.add_argument("run", help="run id, id fragment, deck name, best or last")
+    s.add_argument("--top", type=int, default=15, help="PETSc log_view: events shown")
+    s.add_argument("--campaign")
+    s.set_defaults(func=cmd_log)
 
     from .worker.control import IDLE_TIMEOUT
     s = sub.add_parser("worker", help="start/stop/status of the GPU bench worker")

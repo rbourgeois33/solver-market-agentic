@@ -139,11 +139,12 @@ def add_matrix(system: str, ds_dir: str, name: str | None = None, origin: str = 
     mdir.mkdir(parents=True, exist_ok=True)
     src = Path(meta["source_matrix"])
     files = {}
-    for f in ("A.csr", "b.vec"):  # binary CSR, fast to load (format: sma/csr_io.py)
+    # binary CSR, fast to load (format: sma/csr_io.py); b.orig.vec: b before its projection onto range(A)
+    for f in ("A.csr", "b.vec", *(["b.orig.vec"] if (system / "b.orig.vec").exists() else [])):
         if not (mdir / f).exists():
             shutil.copyfile(system / f, mdir / f".{f}.tmp")
             (mdir / f".{f}.tmp").replace(mdir / f)
-        files[f"{f[0]}_binary"] = f"matrices/{name}/{f}"
+        files["b_orig_binary" if f == "b.orig.vec" else f"{f[0]}_binary"] = f"matrices/{name}/{f}"
     out = mdir / "A.mtx.gz"
     if not out.exists():
         if src.suffix == ".mtx":
@@ -168,7 +169,8 @@ def add_matrix(system: str, ds_dir: str, name: str | None = None, origin: str = 
             "blocks": blocks, "blocks_detected": blocks_detected(ana),
             "also_from": sorted(set(also_from) - {name}),
             "source_file": src.name, "mtx_bytes": mtx_bytes, "mtx_gz_bytes": (mdir / "A.mtx.gz").stat().st_size,
-            "system_sha256": meta["sha256"],
+            "system_sha256": meta["sha256"], **({"rhs_projection": meta["rhs_projection"]}
+                                                 if meta.get("rhs_projection") else {}),
             "symmetric": ana.get("symmetry", {}).get("numerically_symmetric"),
             "positive_diagonal": ana.get("diagonal", {}).get("negative_diagonal") == 0 and
             ana.get("diagonal", {}).get("zero_diagonal") == 0,
@@ -241,8 +243,10 @@ def get(name: str, ds_dir: str, repo: str, out: str) -> Path:
         (system / f).symlink_to((mdir / f).resolve())
     (system / "system.json").write_text(json.dumps({
         "source_matrix": f"hf://datasets/{repo}/matrices/{name}/A.csr", "source_rhs": info["files"]["b"],
-        "nrows": info["nrows"], "nnz": info["nnz"], "sha256": info["system_sha256"]}, indent=2) + "\n")
-    (system / "analysis.json").write_text(json.dumps({**info["analysis"], "csr_sha256": info["system_sha256"]["A.csr"]},
+        "nrows": info["nrows"], "nnz": info["nnz"], "sha256": info["system_sha256"],
+        **({"rhs_projection": info["rhs_projection"]} if info.get("rhs_projection") else {})}, indent=2) + "\n")
+    (system / "analysis.json").write_text(json.dumps({**info["analysis"], "csr_sha256": info["system_sha256"]["A.csr"],
+                                                      "b_sha256": info["system_sha256"].get("b.vec")},
                                                      indent=2) + "\n")
     return system
 
