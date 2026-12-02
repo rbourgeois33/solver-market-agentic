@@ -91,19 +91,54 @@ def infer_section(d: dict, key: str) -> str:
         return found.pop()
     if not found:
         raise deckmod.DeckError(f"{key!r} is not a {lib} parameter in the catalogue (sma params {lib} --grep); "
-                                f"to force it, write SECTION.{key}=VALUE")
+                                f"to force it, write SECTION.{key}=VALUE (a nested key: PARENT.KEY, e.g. "
+                                f"\"smoother: params.chebyshev: degree\", or the full SECTION.PARENT.KEY)")
     raise deckmod.DeckError(f"{key!r} exists in {sorted(found)}: write SECTION.{key}=VALUE")
 
 
+def _ifpack2_only(d: dict, key: str) -> bool:
+    """MueLu deck: `key` is an Ifpack2 (smoother) parameter and not a MueLu one."""
+    if d.get("lib") != "muelu":
+        return False
+    cat = _catalog("muelu")
+    if cat is None:
+        return False
+    return (any(e["name"] == key for e in cat["ifpack2"]) and not any(e["name"] == key for e in cat["muelu"]))
+
+
+def new_place(d: dict, key: str) -> tuple:
+    """Where a key that is not in the deck yet goes: its section (infer_section); an Ifpack2-only key of a
+    MueLu deck goes under precond_params."smoother: params" (the sublist MueLu passes to Ifpack2)."""
+    sec = infer_section(d, key)
+    if sec == "precond_params" and _ifpack2_only(d, key):
+        if "split" in d:
+            raise deckmod.DeckError(f"{key!r} is an Ifpack2 parameter: in a split deck give its full path "
+                                    f"(precond_params.<...>.{key}=VALUE)")
+        return (sec, "smoother: params")
+    return (sec,)
+
+
 def resolve(d: dict, key: str, for_set: bool = True) -> tuple:
-    """Path of `key` in deck d. `a.b.c` with a = a section, split or blocks: that path. A top-level scalar
-    (lib, solver, comment, nullspace): itself. Else the one place the key already is (anywhere in the
-    deck), or, for a new key (--set), its section (infer_section)."""
-    parts = key.split(".")
-    if parts[0] in PATH_ROOTS and len(parts) > 1:
-        return tuple(parts)
+    """Path of `key` in deck d. A dotted key is a path: `a.b.c` with a = a section, split or blocks: that
+    path; otherwise `a` is found where it is in the deck (once) or, for --set, placed as a new key would be,
+    and b.c follows it (e.g. "smoother: params.chebyshev: degree"). Catalogue keys never contain '.'.
+    A top-level scalar (lib, solver, comment, nullspace): itself. Else the one place the key already is
+    (anywhere in the deck), or, for a new key (--set), its place (new_place)."""
     if key in TOP_SCALARS:
         return (key,)
+    parts = key.split(".")
+    if len(parts) > 1:
+        if parts[0] in PATH_ROOTS:
+            return tuple(parts)
+        occ = _occurrences({k: v for k, v in d.items() if k not in TOP_SCALARS}, parts[0])
+        if len(occ) > 1:
+            raise deckmod.DeckError(f"{parts[0]!r} is in several places: {['.'.join(p) for p in occ]}: "
+                                    f"give the full path (e.g. {'.'.join(occ[0])}.{'.'.join(parts[1:])})")
+        if occ:
+            return (*occ[0], *parts[1:])
+        if not for_set:
+            raise deckmod.DeckError(f"{parts[0]!r} is not in the deck")
+        return (*new_place(d, parts[0]), *parts)
     occ = _occurrences({k: v for k, v in d.items() if k not in TOP_SCALARS}, key)
     if len(occ) == 1:
         return occ[0]
@@ -111,7 +146,7 @@ def resolve(d: dict, key: str, for_set: bool = True) -> tuple:
         raise deckmod.DeckError(f"{key!r} is in several places: {['.'.join(p) for p in occ]}: give the path")
     if not for_set:
         raise deckmod.DeckError(f"{key!r} is not in the deck")
-    return (infer_section(d, key), key)
+    return (*new_place(d, key), key)
 
 
 def _set(d: dict, path: tuple, value) -> None:

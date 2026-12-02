@@ -12,7 +12,7 @@ spack:
   - hypre@3.2.1 +rocm amdgpu_target=@GPU_ARCH@ +mpi +gpu-aware-mpi +shared ~int64 ~fortran
   - petsc@3.26.1 +rocm amdgpu_target=@GPU_ARCH@ +kokkos +mpi +shared ~fortran ~examples +hypre ~hdf5
   - trilinos@17.3.0 +rocm amdgpu_target=@GPU_ARCH@ +kokkos +mpi +shared +float
-    +tpetra +belos +muelu +ifpack2 +amesos2 +thyra +stratimikos +teko +anasazi
+    +tpetra +belos +muelu +ifpack2 +amesos2 +tacho +thyra +stratimikos +teko +anasazi
     ~sacado ~fortran ~zoltan ~zoltan2
   - kokkos-kernels@5.2.2 +rocsparse +rocblas
   packages:

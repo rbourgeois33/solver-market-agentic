@@ -10,9 +10,18 @@
 // ParameterList in muelu_xml ("Inverse Type" + "Inverse Factory Library"; inverses of Type MueLu use the
 // MueLu Stratimikos adapter, which also implements "half precision"), on a Teko BlockedTpetraOperator
 // made of the contiguous row blocks; applied as a monolithic Tpetra operator inside the same Belos solve.
+// Native Belos-Tpetra solvers ("TPETRA CG SINGLE REDUCE", ...: BelosTpetra::Impl::SolverManagerBase) do not
+// implement reset() but read X and B from the LinearProblem at every solve(): for them the driver calls
+// setProblem() again instead of reset(Belos::Problem).
+// Timers: with the deck's MueLu "verbosity" medium (MueLu Timings0: totals) or high / extreme (+ per level),
+// the Teuchos TimeMonitor summary of the request (setup, warm-up and every timed solve; zeroed at its
+// start) is printed into lib.log. Host timers without fences: asynchronous GPU work can be charged to a
+// later timer.
 #include <BelosLinearProblem.hpp>
 #include <BelosSolverFactory.hpp>
 #include <BelosTpetraAdapter.hpp>
+#include <Belos_Tpetra_SolverManagerBase.hpp>
+#include <Teuchos_TimeMonitor.hpp>
 #include <Amesos2.hpp>
 #include <Ifpack2_Parameters.hpp>
 #include <MueLu_CreateTpetraPreconditioner.hpp>
@@ -32,6 +41,8 @@
 #include <Teko_InverseLibrary.hpp>
 #include <Teko_PreconditionerFactory.hpp>
 #include <Teko_TpetraInverseFactoryOperator.hpp>
+
+#include <algorithm>
 
 #include "sma_common.hpp"
 
@@ -166,6 +177,14 @@ struct MueLuDriver {
     Teuchos::RCP<Belos::SolverManager<SC, mv_t, op_t>> solver;
     Teuchos::RCP<Belos::LinearProblem<SC, mv_t, op_t>> problem;
     bool first = true;
+    bool native = false;  // BelosTpetra::Impl::SolverManagerBase (no reset())
+    std::string verbosity;
+    {
+      auto top = Teuchos::getParametersFromXmlFile(muelu_xml);
+      if (top->isType<std::string>("verbosity")) verbosity = top->get<std::string>("verbosity");
+    }
+    const bool timers = verbosity == "medium" || verbosity == "high" || verbosity == "extreme";
+    Teuchos::TimeMonitor::zeroOutTimers();
     auto release = [&] {
       solver = Teuchos::null;
       problem = Teuchos::null;
@@ -214,6 +233,7 @@ struct MueLuDriver {
       // Belos objects are built outside the timers (no numerical work).
       auto params = Teuchos::rcp(new Teuchos::ParameterList(*belos_params));
       solver = factory.create(solver_name, params);
+      native = !Teuchos::rcp_dynamic_cast<BelosTpetra::Impl::SolverManagerBase<SC, mv_t, op_t>>(solver).is_null();
       problem = Teuchos::rcp(new Belos::LinearProblem<SC, mv_t, op_t>(A, X, B));
       if (side == "left") problem->setLeftPrec(precOp);
       else problem->setRightPrec(precOp);
@@ -237,7 +257,8 @@ struct MueLuDriver {
         p->set("Output Stream", Teuchos::rcp_static_cast<std::ostream>(os));
         solver->setParameters(p);
       }
-      solver->reset(Belos::Problem);
+      if (native) solver->setProblem(problem);  // reset() is not implemented there (see the header)
+      else solver->reset(Belos::Problem);
       double t0 = now();
       Belos::ReturnType ret = solver->solve();
       Kokkos::fence();
@@ -274,6 +295,15 @@ struct MueLuDriver {
     } catch (std::exception& e) {
       st.error = e.what();
     }
+    if (timers) {
+      std::ostringstream os;
+      os << "\n=== Teuchos TimeMonitor summary (MueLu verbosity " << verbosity << "): setup, warm-up and timed "
+         << "solves of this request; host timers without fences (GPU work may be charged to a later timer)\n";
+      Teuchos::TimeMonitor::summarize(os);
+      std::string out = os.str();
+      fwrite(out.data(), 1, out.size(), stdout);  // into lib.log
+      fflush(stdout);
+    }
     mem.stop();
     st.mem_peak = mem.peak();
     Json j;
@@ -300,7 +330,14 @@ int catalog(const std::string& dir) {
   Belos::SolverFactory<SC, mv_t, op_t> factory;
   std::ofstream names(dir + "/belos.txt");
   int i = 0;
-  for (auto& n : factory.supportedSolverNames()) {
+  // supportedSolverNames() omits the native Belos-Tpetra solvers (packages/belos/tpetra/src/solvers), which
+  // create() accepts: probe them too.
+  std::vector<std::string> solvers;
+  for (auto& n : factory.supportedSolverNames()) solvers.push_back(n);
+  for (const char* n : {"TPETRA CG", "TPETRA CG PIPELINE", "TPETRA CG SINGLE REDUCE", "TPETRA GMRES",
+                        "TPETRA GMRES PIPELINE", "TPETRA GMRES SINGLE REDUCE", "TPETRA GMRES S-STEP", "TPETRA GMRES(S)"})
+    if (std::find(solvers.begin(), solvers.end(), n) == solvers.end()) solvers.push_back(n);
+  for (auto& n : solvers) {
     try {
       auto solver = factory.create(n, Teuchos::parameterList());
       Teuchos::writeParameterListToXmlFile(*solver->getValidParameters(), dir + "/belos_" + std::to_string(i) + ".xml");

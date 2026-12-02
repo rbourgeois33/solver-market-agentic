@@ -14,7 +14,7 @@ spack:
   # Trilinos 17 dropped Epetra/AztecOO/ML/Ifpack/Amesos: do not name their variants (they pin @:16).
   # Teko (block preconditioners, via Stratimikos) needs Thyra + Stratimikos + Anasazi in 17.x (overlay recipe).
   - trilinos@17.3.0 +cuda cuda_arch=@GPU_ARCH@ +wrapper +cusparse +kokkos +mpi +shared +float
-    +tpetra +belos +muelu +ifpack2 +amesos2 +thyra +stratimikos +teko +anasazi
+    +tpetra +belos +muelu +ifpack2 +amesos2 +tacho +thyra +stratimikos +teko +anasazi
     ~sacado ~fortran ~zoltan ~zoltan2
   packages:
     all:

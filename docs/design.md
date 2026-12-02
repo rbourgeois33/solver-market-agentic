@@ -59,7 +59,7 @@ logging its reasoning. Results go, by an explicit command, to a public dataset o
 | Final outputs | `index.md`, `report.png` (log evolution), `report.md` (ranking, failures, every configuration linked to `runs/<id>/`), `best.yaml`, `reasoning.md` (final summary), `suggestions.md`, `transcripts/`. |
 | Record of the agent | `reasoning.md` in a fixed structure: analysis, plan, per batch hypotheses -> runs -> results -> conclusions, final summary. |
 | Build | spack environment `spack/spack.yaml.in`, pinned versions, overlay repo `spack/repo` (subclasses of spack's builtin recipes: newer versions, minimal changes). The agent does not edit the build: it may write suggestions, which we implement (the recipe converges over time). |
-| Versions | hypre 3.2.1, PETSc 3.26.1 (+kokkos), Trilinos 17.3.0 (Tpetra, MueLu, Belos, Ifpack2, Amesos2, Teko, Stratimikos, Thyra; +cusparse or rocSPARSE, +float), Kokkos / Kokkos Kernels 5.2.2. |
+| Versions | hypre 3.2.1, PETSc 3.26.1 (+kokkos), Trilinos 17.3.0 (Tpetra, MueLu, Belos, Ifpack2, Amesos2 with KLU2 + Tacho (GPU direct solver, overlay variant `+tacho`), Teko, Stratimikos, Thyra; +cusparse or rocSPARSE, +float), Kokkos / Kokkos Kernels 5.2.2. |
 | BLAS/LAPACK | netlib-lapack (only CPU-side small dense work). |
 | GPUs | 1 GPU / 1 MPI rank in v1; drivers use distributed objects so multi-GPU is a later option. |
 

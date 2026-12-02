@@ -174,3 +174,56 @@ def test_log_digests(tmp_path):
     assert out.index("KSPSolve") < out.index("MatMult") and "HOST (GPU %F < 100): MatSolve" in out
     p.write_text("")
     assert "empty" in T.log_digest(p)
+
+
+MUELU = """lib: muelu
+solver: Pseudoblock CG
+solver_params: {Maximum Iterations: 1000}
+precond_params:
+  multigrid algorithm: sa
+  'smoother: type': CHEBYSHEV
+  'smoother: params': {'chebyshev: degree': 2}
+  'coarse: type': KLU2
+"""
+MUELU_CAT = {"muelu": [{"name": "smoother: type"}, {"name": "smoother: params"}, {"name": "coarse: type"},
+                       {"name": "multigrid algorithm"}],
+             "ifpack2": [{"name": "chebyshev: degree"}, {"name": "chebyshev: ratio eigenvalue"},
+                         {"name": "relaxation: type"}],
+             "belos": {"Pseudoblock CG": [{"name": "Maximum Iterations"}]}}
+
+
+def test_derive_muelu_nested_paths(decks, monkeypatch):
+    monkeypatch.setattr(T, "_catalog", lambda lib: MUELU_CAT)
+    d = yaml.safe_load(MUELU)
+    # PARENT.KEY follows PARENT where it is in the deck (the --sweep that failed in a campaign)
+    assert T.resolve(d, "smoother: params.chebyshev: degree") == \
+        ("precond_params", "smoother: params", "chebyshev: degree")
+    assert T.resolve(d, "chebyshev: degree") == ("precond_params", "smoother: params", "chebyshev: degree")
+    # a new Ifpack2-only key goes under "smoother: params"; a MueLu key to precond_params
+    assert T.resolve(d, "chebyshev: ratio eigenvalue") == \
+        ("precond_params", "smoother: params", "chebyshev: ratio eigenvalue")
+    assert T.resolve(d, "coarse: type") == ("precond_params", "coarse: type")
+    # no "smoother: params" yet: created
+    d2 = yaml.safe_load(MUELU)
+    del d2["precond_params"]["smoother: params"]
+    assert T.resolve(d2, "relaxation: type") == ("precond_params", "smoother: params", "relaxation: type")
+    assert T.resolve(d2, "smoother: params.chebyshev: degree") == \
+        ("precond_params", "smoother: params", "chebyshev: degree")
+    with pytest.raises(D.DeckError, match="not in the deck"):
+        T.resolve(d2, "smoother: params.chebyshev: degree", for_set=False)
+    # split deck: an Ifpack2-only key needs its full path
+    d3 = dict(yaml.safe_load(MUELU), split={"blocks": []})
+    del d3["precond_params"]["smoother: params"]
+    with pytest.raises(D.DeckError, match="full path"):
+        T.new_place(d3, "relaxation: type")
+
+
+def test_derive_muelu_nested_sweep(decks, monkeypatch):
+    monkeypatch.setattr(T, "_catalog", lambda lib: MUELU_CAT)
+    (decks / "m01.yaml").write_text(MUELU)
+    T.derive(str(decks / "m01.yaml"), "m_cheb{v}.yaml", [], [],
+             [["smoother: params.chebyshev: degree", "1", "3"]], None, decks)
+    assert load(decks / "m_cheb3.yaml")["precond_params"]["smoother: params"] == {"chebyshev: degree": 3}
+    T.derive(str(decks / "m01.yaml"), "m02.yaml", ["chebyshev: ratio eigenvalue=20"], [], [], None, decks)
+    assert load(decks / "m02.yaml")["precond_params"]["smoother: params"] == \
+        {"chebyshev: degree": 2, "chebyshev: ratio eigenvalue": 20}
