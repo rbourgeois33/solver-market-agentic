@@ -23,8 +23,9 @@ class Trilinos(BuiltinTrilinos):
 
     # Amesos2 Tacho: the ShyLU_Node Tacho sparse direct solver (Kokkos; on the GPU with +rocm / +cuda), e.g. as
     # a MueLu coarse solver ("coarse: type": Tacho). Only the ShyLU_NodeTacho subpackage (+ TrilinosSS for
-    # its ordering), not +shylu (which needs Zoltan). With HIP, Tacho's CMake requires the rocBLAS, rocSPARSE
-    # and rocSOLVER TPLs (packages/shylu/shylu_node/tacho/CMakeLists.txt); with CUDA it calls cuBLAS / cuSOLVER.
+    # its ordering), not +shylu (which needs Zoltan). Tacho calls the vendor BLAS, sparse and solver libraries
+    # (packages/shylu/shylu_node/tacho/cmake/Dependencies.cmake: CUBLAS CUSPARSE CUSOLVER / ROCBLAS ROCSPARSE
+    # ROCSOLVER; with HIP its CMakeLists.txt requires all three): the same three TPLs on both backends (_TACHO_TPLS).
     variant("tacho", default=False, description="Amesos2 Tacho direct solver (ShyLU_NodeTacho)")
     conflicts("+tacho", when="~amesos2")
     conflicts("+tacho", when="~kokkos")
@@ -32,6 +33,7 @@ class Trilinos(BuiltinTrilinos):
         depends_on("rocblas")
         depends_on("rocsparse")
         depends_on("rocsolver")
+    # (+cuda: cuBLAS, cuSPARSE and cuSOLVER are part of the cuda package Trilinos already depends on.)
 
     def cmake_args(self):
         args = super().cmake_args()
@@ -46,13 +48,23 @@ class Trilinos(BuiltinTrilinos):
             # Tacho<float> (Tpetra float) against a library that lacks it (undefined Tacho::Driver<float>).
             if spec.satisfies("+float"):
                 args.append(self.define("Trilinos_ENABLE_FLOAT", True))
-            if spec.satisfies("+rocm"):
-                for tpl, name in (("ROCBLAS", "rocblas"), ("ROCSPARSE", "rocsparse"), ("ROCSOLVER", "rocsolver")):
-                    args += [self.define(f"TPL_ENABLE_{tpl}", True),
-                             self.define(f"{tpl}_DIR", join_path(spec[name].prefix, "lib", "cmake", name))]
-            if spec.satisfies("+cuda"):
-                args += [self.define("TPL_ENABLE_CUBLAS", True), self.define("TPL_ENABLE_CUSOLVER", True)]
+            # The vendor BLAS / sparse / solver TPLs. HIP: CMake package config dirs ($ROCM/lib/cmake/<name>);
+            # CUDA: Trilinos finds them through CUDAToolkit (cmake/TPLs/FindTPLCU*.cmake) in the cuda prefix.
+            backend = "rocm" if spec.satisfies("+rocm") else "cuda" if spec.satisfies("+cuda") else None
+            for tpl, name in _TACHO_TPLS.get(backend, ()):
+                args.append(self.define(f"TPL_ENABLE_{tpl}", True))
+                if backend == "rocm":
+                    args.append(self.define(f"{tpl}_DIR", join_path(spec[name].prefix, "lib", "cmake", name)))
+            if backend == "cuda":
+                args.append(self.define("CUDAToolkit_ROOT", spec["cuda"].prefix))
         return args
+
+
+# Tacho's vendor TPLs per GPU backend: (Trilinos TPL name, spack package on HIP).
+_TACHO_TPLS = {
+    "cuda": (("CUBLAS", "cuda"), ("CUSPARSE", "cuda"), ("CUSOLVER", "cuda")),
+    "rocm": (("ROCBLAS", "rocblas"), ("ROCSPARSE", "rocsparse"), ("ROCSOLVER", "rocsolver")),
+}
 
 
 def _obsolete_teko_conflict(directive) -> bool:

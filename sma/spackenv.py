@@ -1,9 +1,10 @@
 """Render the spack environment template into $SMA_WORK/env/spack.yaml for this machine (sma build does it).
 
-Template: machines/<machine>/spack.yaml.in if the profile has one (its own specs, e.g. +rocm), else the shared
-spack/spack.yaml.in. Placeholders: @GPU_ARCH@ ($SMA_GPU_ARCH, else detected on this node), @MACHINE_PACKAGES@,
-@REPO_DIR@, @SMA_WORK@, @STAGE_DIR@, @BUILD_JOBS@. In machines/<machine>/packages.yaml.in every @X_PREFIX@ is
-replaced by $SMA_X_PREFIX (spack does not expand env variables in external paths).
+Template: spack/spack.yaml.in, the same for every machine. Placeholders: the GPU variants of BACKEND_SPECS for
+$SMA_GPU_BACKEND, with <arch> = $SMA_GPU_ARCH (else detected on this node); @MACHINE_PACKAGES@, @REPO_DIR@,
+@SMA_WORK@, @STAGE_DIR@, @BUILD_JOBS@. Machine-specific package settings (externals, providers, a pinned host
+target) live in machines/<machine>/packages.yaml.in, where every @X_PREFIX@ is replaced by $SMA_X_PREFIX (spack
+does not expand env variables in external paths).
 """
 import os
 import re
@@ -11,6 +12,22 @@ import subprocess
 from pathlib import Path
 
 from . import REPO_DIR, gpu_backend, sma_work
+
+
+# GPU variants of the specs per backend ({arch}: spack's cuda_arch or amdgpu_target). The vendor TPLs are the
+# same three on both sides (BLAS, sparse, dense solvers); spack/spack.yaml.in says why each variant is there.
+BACKEND_SPECS = {
+    "cuda": {
+        "@GPU@": "+cuda cuda_arch={arch}",
+        "@KK_GPU@": "+cublas +cusparse +cusolver +execspace_cuda +memspace_cudaspace",
+        "@TRILINOS_GPU@": "+wrapper +cusparse",
+    },
+    "hip": {
+        "@GPU@": "+rocm amdgpu_target={arch}",
+        "@KK_GPU@": "+rocblas +rocsparse +rocsolver",
+        "@TRILINOS_GPU@": "",
+    },
+}
 
 
 def detect_gpu_arch() -> str:
@@ -41,20 +58,19 @@ def render(machine: str, gpu_arch: str | None, build_jobs: int) -> Path:
     subs = {
         "@MACHINE_PACKAGES@": str(env_dir / "packages.yaml"),
         "@REPO_DIR@": str(REPO_DIR),
-        "@GPU_ARCH@": arch,
         "@SMA_WORK@": str(work),
         "@STAGE_DIR@": stage,
         "@BUILD_JOBS@": str(build_jobs),
     }
-    template = mdir / "spack.yaml.in"
-    if not template.exists():
-        template = REPO_DIR / "spack" / "spack.yaml.in"
+    subs.update({k: v.format(arch=arch) for k, v in BACKEND_SPECS[gpu_backend()].items()})
+    template = REPO_DIR / "spack" / "spack.yaml.in"
     text = template.read_text()
     for k, v in subs.items():
         text = text.replace(k, v)
+    text = re.sub(r"[ \t]+$", "", text, flags=re.M)   # an empty variant list at the end of a spec line
     if left := sorted(set(re.findall(r"@[A-Z_]+@", text))):
         raise SystemExit(f"{template}: unknown placeholders {left}")
     target = env_dir / "spack.yaml"
     target.write_text(text)
-    print(f"spack environment: {target} (machine {machine}, template {template}, gpu arch {arch})")
+    print(f"spack environment: {target} (machine {machine}, {gpu_backend()} {arch})")
     return target

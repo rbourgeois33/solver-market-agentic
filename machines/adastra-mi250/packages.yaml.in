@@ -3,6 +3,9 @@
 # machines/<profile>/env.sh (spack does not expand env variables in external paths).
 packages:
   all:
+    # Concretized on the login node (compute nodes have no internet): pin the host target of the compute nodes.
+    require:
+    - target=zen3
     providers:
       mpi: [cray-mpich]
   gcc:

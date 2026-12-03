@@ -44,17 +44,34 @@ def test_rocm_smi_driver():
     assert parse_rocm_smi("") is None
 
 
-def test_spack_template_per_machine(tmp_path, monkeypatch):
+def test_spack_template_per_backend(tmp_path, monkeypatch):
     from sma import spackenv
     repo = tmp_path / "repo"
     (repo / "machines" / "m").mkdir(parents=True)
     (repo / "spack").mkdir()
     (repo / "machines" / "m" / "packages.yaml.in").write_text("prefix: @ROCM_PREFIX@\n")
-    (repo / "spack" / "spack.yaml.in").write_text("shared @GPU_ARCH@\n")
+    (repo / "spack" / "spack.yaml.in").write_text("- a @GPU@ +x\n- t @GPU@ +y @TRILINOS_GPU@\n- kk @KK_GPU@\n")
     monkeypatch.setattr(spackenv, "REPO_DIR", repo)
     monkeypatch.setenv("SMA_WORK", str(tmp_path / "work"))
     monkeypatch.setenv("SMA_ROCM_PREFIX", str(tmp_path))
-    assert spackenv.render("m", "gfx90a", 4).read_text() == "shared gfx90a\n"
-    (repo / "machines" / "m" / "spack.yaml.in").write_text("own +rocm amdgpu_target=@GPU_ARCH@\n")
-    assert spackenv.render("m", "gfx942", 4).read_text() == "own +rocm amdgpu_target=gfx942\n"
+    monkeypatch.setenv("SMA_GPU_BACKEND", "hip")
+    assert spackenv.render("m", "gfx942", 4).read_text() == (
+        "- a +rocm amdgpu_target=gfx942 +x\n- t +rocm amdgpu_target=gfx942 +y\n- kk +rocblas +rocsparse +rocsolver\n")
     assert (tmp_path / "work" / "env" / "packages.yaml").read_text() == f"prefix: {tmp_path}\n"
+    monkeypatch.setenv("SMA_GPU_BACKEND", "cuda")
+    assert spackenv.render("m", "90", 4).read_text() == (
+        "- a +cuda cuda_arch=90 +x\n- t +cuda cuda_arch=90 +y +wrapper +cusparse\n"
+        "- kk +cublas +cusparse +cusolver +execspace_cuda +memspace_cudaspace\n")
+
+
+def test_spack_template_unknown_placeholder(tmp_path, monkeypatch):
+    from sma import spackenv
+    repo = tmp_path / "repo"
+    (repo / "machines" / "m").mkdir(parents=True)
+    (repo / "spack").mkdir()
+    (repo / "machines" / "m" / "packages.yaml.in").write_text("packages: {}\n")
+    (repo / "spack" / "spack.yaml.in").write_text("- a @NOPE@\n")
+    monkeypatch.setattr(spackenv, "REPO_DIR", repo)
+    monkeypatch.setenv("SMA_WORK", str(tmp_path / "work"))
+    with pytest.raises(SystemExit, match="NOPE"):
+        spackenv.render("m", "90", 4)

@@ -1,6 +1,8 @@
-# Template rendered by `sma build` (step concretize) into $SMA_WORK/env/spack.yaml.
-# The GPU arch comes from $SMA_GPU_ARCH (machine env.sh) or the GPU of the node. A machine profile may ship
-# its own machines/<machine>/spack.yaml.in instead of this one (e.g. +rocm specs).
+# Template rendered by `sma build` (step concretize) into $SMA_WORK/env/spack.yaml, the same for every machine.
+# The GPU variants are placeholders (GPU, KK_GPU, TRILINOS_GPU between @), filled by sma/spackenv.py from its
+# table BACKEND_SPECS for $SMA_GPU_BACKEND (cuda or hip) and $SMA_GPU_ARCH (machine env.sh, else the GPU of the node).
+# Machine-specific package settings (externals, providers, a pinned host target) go in
+# machines/<machine>/packages.yaml.in, included below.
 # Changes go here (or in the overlay repo spack/repo), never in the rendered copy: it is rewritten.
 spack:
   include:
@@ -8,14 +10,21 @@ spack:
   repos:
     sma: @REPO_DIR@/spack/repo/spack_repo/sma
   specs:
-  - hypre@3.2.1 +cuda cuda_arch=@GPU_ARCH@ +mpi +gpu-aware-mpi +shared ~int64 ~fortran
+  - hypre@3.2.1 @GPU@ +mpi +gpu-aware-mpi +shared ~int64 ~fortran
   # +hypre: PCHYPRE (BoomerAMG inside PETSc, e.g. per fieldsplit block), same hypre as the hypre driver
-  - petsc@3.26.1 +cuda cuda_arch=@GPU_ARCH@ +kokkos +mpi +shared ~fortran ~examples +hypre ~hdf5
+  - petsc@3.26.1 @GPU@ +kokkos +mpi +shared ~fortran ~examples +hypre ~hdf5
   # Trilinos 17 dropped Epetra/AztecOO/ML/Ifpack/Amesos: do not name their variants (they pin @:16).
   # Teko (block preconditioners, via Stratimikos) needs Thyra + Stratimikos + Anasazi in 17.x (overlay recipe).
-  - trilinos@17.3.0 +cuda cuda_arch=@GPU_ARCH@ +wrapper +cusparse +kokkos +mpi +shared +float
+  # TRILINOS_GPU: with CUDA +wrapper (nvcc_wrapper; with HIP Kokkos compiles with hipcc) and +cusparse (the recipe
+  # has no HIP counterpart: on both backends the vendor TPLs come from the kokkos-kernels spec below).
+  - trilinos@17.3.0 @GPU@ +kokkos +mpi +shared +float @TRILINOS_GPU@
     +tpetra +belos +muelu +ifpack2 +amesos2 +tacho +thyra +stratimikos +teko +anasazi
     ~sacado ~fortran ~zoltan ~zoltan2
+  # Kokkos Kernels (PETSc aijkokkos + Tpetra), KK_GPU: the vendor BLAS, sparse and solver TPLs (what PETSc
+  # enables when it builds KK itself), and kernels pre-instantiated for the device spaces: with CUDA the builtin
+  # recipe turns KokkosKernels_INST_EXECSPACE_CUDA / _MEMSPACE_CUDASPACE OFF unless asked (KK's own default is
+  # ON); with HIP the recipe has no such variant, so KK keeps its default ON.
+  - kokkos-kernels@5.2.2 @KK_GPU@
   packages:
     all:
       # BLAS/LAPACK only serve CPU-side small dense work: the reference implementation is enough.

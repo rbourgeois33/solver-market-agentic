@@ -68,7 +68,8 @@ logging its reasoning. Results go, by an explicit command, to a public dataset o
   programs that link CUDA/HIP need the GPU driver.
 - GPU runtime: `SMA_GPU_BACKEND=cuda|hip` (machine env.sh). The drivers' few runtime calls go through
   `drivers/common/sma_gpu.hpp`; GPU-rule lists that differ by runtime are keyed by backend in
-  `sma/gpu_support.yaml`; a machine may ship its own `spack.yaml.in`.
+  `sma/gpu_support.yaml`; one `spack/spack.yaml.in` for every machine, its GPU variants filled per backend
+  (`BACKEND_SPECS` in `sma/spackenv.py`: same vendor TPLs on both sides).
 - Spack does not expand environment variables in external paths: `sma build` writes them in from the
   loaded modules (`machines/<name>/packages.yaml.in`).
 - Drivers keep their RPATH and are configured from scratch on every build (library install paths change).

@@ -260,14 +260,13 @@ Details (contents, how the best is chosen, Hugging Face access): [docs/dataset.m
 
 ## Another machine
 
-A machine profile is a directory `machines/<name>/` with four files (five for a non-CUDA machine). Copy
+A machine profile is a directory `machines/<name>/` with four files. Copy
 `machines/jean-zay/` (NVIDIA) or `machines/adastra-mi250/` (AMD) and edit:
 
 | file | what |
 |---|---|
 | `env.sh` | modules (gcc, CUDA or ROCm, GPU-aware MPI, cmake, python); `SMA_MACHINE=<name>`, `SMA_WORK`, `SMA_GPU_BACKEND` (`cuda` or `hip`), `SMA_GPU_ARCH` (Spack's `cuda_arch`, e.g. 90 for H100, or `amdgpu_target`, e.g. gfx90a for MI250X); `SMA_DRIVER_LAUNCHER`, how a driver starts inside a GPU job (e.g. `srun --ntasks=1 ...`); `SMA_<X>_PREFIX` for every `@<X>_PREFIX@` of `packages.yaml.in`; Spack's `setup-env.sh` |
-| `packages.yaml.in` | Spack externals (compiler, CUDA or ROCm, MPI, cmake), with `@GCC_PREFIX@`-style placeholders |
-| `spack.yaml.in` | optional: the machine's own Spack environment (specs with `+rocm amdgpu_target=@GPU_ARCH@` ...) instead of the shared `spack/spack.yaml.in` (`+cuda`) |
+| `packages.yaml.in` | Spack externals (compiler, CUDA or ROCm, MPI, cmake), with `@GCC_PREFIX@`-style placeholders; other machine-specific package settings (providers, `require: [target=...]` when concretizing on a login node of another CPU). The specs are the shared `spack/spack.yaml.in`, whose GPU variants (`+cuda cuda_arch=` / `+rocm amdgpu_target=`, vendor TPLs) `sma build` fills from `SMA_GPU_BACKEND` and `SMA_GPU_ARCH` |
 | `cpu.slurm` | header of a CPU job (`#SBATCH` partition, cores, time), then `source machines/<name>/env.sh; "$@"`. Without internet on compute nodes, resolve versions and download sources on the login node: `sma build --step concretize`, then the install step in a GPU job |
 | `gpu.slurm` | header of a one-GPU job (constraint, QoS, `--gres=gpu:1`), then `source machines/<name>/env.sh; "$@"` |
 
