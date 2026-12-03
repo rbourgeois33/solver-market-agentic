@@ -1,8 +1,8 @@
 # Source me: Jean Zay (IDRIS) H100 profile of solver-market-agentic.
-# Before sourcing, if you have several Slurm accounts: export SBATCH_ACCOUNT=<your account>@h100
+# Before sourcing: export SBATCH_ACCOUNT=<your project>@h100   (idrproj lists your projects)
 # Toolchain: gcc 13.3 + CUDA 12.8 + CUDA-aware OpenMPI 4.1.6.
 module purge
-module load arch/h100 gcc/13.3.0 cuda/12.8.0 openmpi/4.1.6-cuda cmake/3.31.4 python/3.11.5 2>/dev/null
+module load arch/h100 gcc/13.3.0 cuda/12.8.0 openmpi/4.1.6-cuda cmake/3.31.4 python/3.11.5
 export SMA_MACHINE=jean-zay
 export SMA_GPU_BACKEND=cuda
 export SMA_GPU_ARCH=90                        # H100 (the CPU job that renders the spack env has no GPU)

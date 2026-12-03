@@ -1,12 +1,13 @@
 """sma build: libraries (spack, cache reuse) + the three drivers + parameter catalogues.
 
-Two steps, each runnable on its own with --step:
-  concretize  render the spack environment for this machine, concretize, fetch the sources of what is
-              not installed (needs internet; GPU nodes are often offline)
-  install     spack install, build the drivers, build the catalogues (needs a GPU: configure tests
-              of GPU libraries run GPU code)
-Mode slurm: concretize in a CPU job, install in a GPU job after it (machines/<machine>/{cpu,gpu}.slurm);
-the command waits for both and reports. Mode local (a machine with a GPU and internet): both steps here.
+Steps (each runnable on its own with --step):
+  bootstrap   spack's own tools (clingo) + its package index           here: needs internet
+  concretize  render the spack environment for this machine, concretize  CPU job (module paths of the compute nodes)
+  fetch       download the sources of what is not installed               here: needs internet
+  install     spack install, the drivers, the stack record, the catalogues  GPU job (configure tests of GPU
+              libraries run GPU code; the catalogues run the drivers)
+Mode slurm (`sma build` on a login node): bootstrap, concretize job, fetch, install job; it waits for the jobs
+and reports. Compute nodes never need internet. Mode local (a machine with a GPU and internet): every step here.
 --drivers rebuilds only the drivers (CPU job in mode slurm).
 
 spack reuses what is installed: a build with nothing to change is quick. --rebuild (uninstall the
@@ -68,22 +69,28 @@ def _run(cmd: str) -> int:
     return subprocess.run(["bash", "-c", cmd], cwd=REPO_DIR).returncode
 
 
+def _cores() -> int:
+    """Cores this process may use (the job's allocation, not the whole node)."""
+    return len(os.sched_getaffinity(0)) or 8
+
+
 def step(name: str, rebuild: bool) -> int:
     """One build step, in this process."""
     env = f"spack env activate {sma_work() / 'env'} &&"
+    if name == "bootstrap":
+        return _run("spack bootstrap now")
     if name == "concretize":
         from .spackenv import render
-        render(os.environ["SMA_MACHINE"], None, os.cpu_count() or 8)
-        rc = _run(f"{env} spack concretize -f")
-        if rc:
-            return rc
+        render(os.environ["SMA_MACHINE"])
+        return _run(f"{env} spack concretize -f")
+    if name == "fetch":
         out = subprocess.run(["bash", "-c", f"{env} spack fetch -m"], cwd=REPO_DIR, capture_output=True, text=True)
         print(out.stdout[-3000:], out.stderr[-3000:], flush=True)
         # spack fails when there is nothing to fetch (everything installed): a success here
         return 0 if out.returncode == 0 or "no uninstalled specs" in out.stdout + out.stderr else out.returncode
     if name == "install":
         rc = _run(f"{env} spack uninstall -y -a --dependents {STACK}") if rebuild else 0
-        rc = rc or _run(f"{env} spack install --fail-fast") or _run("drivers/build.sh")
+        rc = rc or _run(f"{env} spack install --fail-fast -j {_cores()}") or _run("drivers/build.sh")
         return rc or write_stack() or _run("sma catalog")
     if name == "drivers":
         return _run("drivers/build.sh") or write_stack()
@@ -92,37 +99,45 @@ def step(name: str, rebuild: bool) -> int:
     raise SystemExit(f"unknown step {name}")
 
 
+def _job(kind: str, args: list[str], name: str, options: list[str] = ()) -> int:
+    """One step in a Slurm job, waited for; prints the end of its log."""
+    print(f"--- {name}: {kind.upper()} job", flush=True)
+    return slurm.run_and_wait(kind, ["sma", "build", *args], name, options)
+
+
 def build(mode: str, rebuild: bool, only: str | None = None, drivers: bool = False, on: str = "cpu",
           options: list[str] = ()) -> int:
     if rebuild and os.environ.get("SMA_ALLOW_REBUILD") != "1":
         raise SystemExit("--rebuild uninstalls the GPU stack (~1 h): set SMA_ALLOW_REBUILD=1 to confirm")
     if not shutil.which("spack"):
         raise SystemExit("spack not found: install it once (README, 'Install') and source machines/<machine>/env.sh")
-    rb = ["--rebuild"] if rebuild else []
     if only:  # inside a job, or by hand
         return step(only, rebuild)
     if mode == "local":
-        steps = ["drivers"] if drivers else ["concretize", "install"]
+        steps = ["drivers"] if drivers else ["bootstrap", "concretize", "fetch", "install"]
         rc = 0
         for s in steps:
             rc = rc or step(s, rebuild)
         _log(("OK" if rc == 0 else "FAILED") + f" (local: {', '.join(steps)})")
         return rc
     if drivers:
-        rc = slurm.run_and_wait(on, ["sma", "build", "--step", "drivers"], "sma-drivers", options)
+        rc = _job(on, ["--step", "drivers"], "sma-drivers", options)
         _log(("OK" if rc == 0 else "FAILED") + " (drivers)")
         return rc
-    j1 = slurm.sbatch("cpu", ["sma", "build", "--step", "concretize"], "sma-concretize")
-    j2 = slurm.sbatch("gpu", ["sma", "build", "--step", "install", *rb], "sma-build",
-                      [f"--dependency=afterok:{j1}", "--time=02:00:00"])
-    print(f"submitted: concretize + fetch job {j1}, GPU build job {j2} (waiting; logs in {slurm.log_dir()})",
-          flush=True)
-    states = slurm.wait([j1, j2])
-    ok = all(s in slurm.OK for s in states.values())
-    report = (f"jobs: {j1} {states[j1]}, {j2} {states[j2]} (rebuild={rebuild})\n"
-              f"concretize log: {slurm.log_of(j1)}\nGPU build log: {slurm.log_of(j2)}\n"
-              f"--- end of the {'GPU build' if states[j1] in slurm.OK else 'concretize'} log ---\n"
-              + slurm.tail(slurm.log_of(j2 if states[j1] in slurm.OK else j1)))
+    done = []
+    for s in ("bootstrap", "concretize", "fetch", "install"):
+        if s == "concretize":
+            rc = _job("cpu", ["--step", s], "sma-concretize")
+        elif s == "install":
+            rc = _job("gpu", ["--step", s, *(["--rebuild"] if rebuild else [])], "sma-build",
+                      [*slurm.profile_options("build"), "--time=02:00:00"])
+        else:
+            print(f"--- {s}: here (needs internet)", flush=True)
+            rc = step(s, rebuild)
+        done.append(f"{s} {'OK' if rc == 0 else 'FAILED'}")
+        if rc:
+            break
+    report = ", ".join(done) + f" (rebuild={rebuild}); job logs in {slurm.log_dir()}"
     print(report)
-    _log(("OK" if ok else "FAILED") + "\n```\n" + report + "\n```")
-    return 0 if ok else 1
+    _log(("OK" if rc == 0 else "FAILED") + f": {report}")
+    return rc

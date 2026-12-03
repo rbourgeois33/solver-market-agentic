@@ -2,10 +2,13 @@
 node shape and run their arguments: cpu.slurm (CPU work: conversion, analysis, concretization, driver
 builds) and gpu.slurm (one GPU: library builds, catalogues, the bench worker). Nothing user-specific is
 in them: the account comes from Slurm's own SBATCH_ACCOUNT variable, logs go to $SMA_WORK/logs.
+A profile may add sbatch options per kind of job in its env.sh: $SMA_SBATCH_CPU, $SMA_SBATCH_GPU, and
+$SMA_SBATCH_BUILD for the library build job (e.g. the node shape of one of several GPU types).
 """
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -34,12 +37,22 @@ def log_dir() -> Path:
     return d
 
 
+def profile_options(name: str) -> list[str]:
+    """sbatch options the machine profile adds to one kind of job: $SMA_SBATCH_<NAME> (CPU, GPU, BUILD)."""
+    return shlex.split(os.environ.get(f"SMA_SBATCH_{name.upper()}", ""))
+
+
+_NAMES: dict[str, str] = {}  # job id -> job name, for the log path of a job that never started
+
+
 def sbatch(kind: str, cmd: list[str], name: str, options: list[str] = (), output: str | None = None) -> str:
-    """Submit `cmd` in the machine's <kind> job script; returns the job id."""
+    """Submit `cmd` in the machine's <kind> job script; returns the job id. Options: the profile's
+    $SMA_SBATCH_<KIND>, then `options` (which win)."""
     wrapped = ["bash", "-c", f'"$@"; rc=$?; echo "{EXIT_MARK}$rc"; exit $rc', "sma-job", *cmd]
     out = subprocess.run(
         ["timeout", "100", "sbatch", "--parsable", f"--job-name={name}",
-         f"--output={output or log_dir() / '%x-%j.out'}", *options, str(machine_script(kind)), *wrapped],
+         f"--output={output or log_dir() / '%x-%j.out'}", *profile_options(kind), *options,
+         str(machine_script(kind)), *wrapped],
         cwd=REPO_DIR, capture_output=True, text=True)
     if out.returncode != 0:
         msg = out.stderr.strip() or out.stdout.strip()
@@ -47,11 +60,13 @@ def sbatch(kind: str, cmd: list[str], name: str, options: list[str] = (), output
             msg += ("\n\nSet the Slurm account to use (Slurm reads it from the environment), e.g.\n"
                     "  export SBATCH_ACCOUNT=<account>      # in this shell, or in machines/<machine>/env.sh")
         raise SystemExit(f"sbatch failed: {msg}")
-    return out.stdout.strip().split(";")[0]
+    job = out.stdout.strip().split(";")[0]
+    _NAMES[job] = name
+    return job
 
 
 def log_of(job: str) -> Path:
-    return next(log_dir().glob(f"*-{job}.out"), log_dir() / f"<name>-{job}.out")
+    return next(log_dir().glob(f"*-{job}.out"), log_dir() / f"{_NAMES.get(job, 'sma')}-{job}.out")
 
 
 def state(job: str) -> str:

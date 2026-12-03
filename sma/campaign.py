@@ -6,7 +6,7 @@
 1. Creates the campaign, or resumes it if DIR/campaign.json exists: the campaign parameters are then
    those of campaign.json, except --budget, which may be changed (e.g. raised to continue).
 2. Writes the agent's prompt (prompts/agent.md, filled in) and its permissions
-   (DIR/.claude/settings.json: sma, read-only commands, Slurm queries (cluster) or nvidia-smi
+   (DIR/.claude/settings.json: sma, read-only commands, Slurm queries (cluster) or nvidia-smi / rocm-smi
    (local), reading the campaign / repo docs / installed libraries and sources, writing only in DIR,
    web access to the libraries' documentation sites).
 3. Runs agent sessions until: DONE file written, budget exhausted (+ final summary), 2 consecutive
@@ -36,7 +36,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import REPO_DIR, HelpFormatter, slurm, sma_work
+from . import REPO_DIR, HelpFormatter, gpu_backend, slurm, sma_work
 from .campaign_state import Campaign, add_campaign_args, given
 from .status import StatusLine
 from .worker import control
@@ -55,6 +55,11 @@ AGENT_FORBIDDEN = ("campaign", "dataset", "worker start", "worker stop", "catalo
 
 
 # ------------------------------------------------------------------ permissions
+def gpu_smi() -> str:
+    """The GPU query tool the agent may run in mode local."""
+    return "nvidia-smi" if gpu_backend() == "cuda" else "rocm-smi"
+
+
 def read_roots(cdir: Path, system: Path) -> list[Path]:
     return [cdir, system, REPO_DIR / "docs", REPO_DIR / "decks", REPO_DIR / "prompts", REPO_DIR / "sma",
             REPO_DIR / "README.md", sma_work() / "share", sma_work() / "install", sma_work() / "view",
@@ -74,9 +79,7 @@ def settings(cdir: Path, system: Path, mode: str) -> dict:
     # cannot be allowed by a prefix rule: they go inside `sma shell '...'` (bwrap, writes only in
     # decks/ and work/), as do sed/awk/python/find, which could write anywhere if allowed directly.
     allow = ["Bash(sma:*)"] + [f"Bash({c}:*)" for c in READ_ONLY_CMDS]
-    # TODO(AMD): mode local only allows/documents nvidia-smi; an AMD machine in mode local needs rocm-smi here
-    # and in prompt() (mode local is not used yet: both clusters run in mode slurm).
-    allow += ["Bash(squeue:*)", "Bash(sacct:*)"] if mode == "slurm" else ["Bash(nvidia-smi:*)"]
+    allow += ["Bash(squeue:*)", "Bash(sacct:*)"] if mode == "slurm" else [f"Bash({gpu_smi()}:*)"]
     for r in read_roots_:
         allow.append(f"Read({a(r)})")  # the path itself (e.g. Grep rooted at a directory)
         if r.suffix == "":
@@ -98,7 +101,7 @@ def prompt(c: Campaign, mode: str, session: int) -> str:
                  f"(t_setup + {k} t_solve) / {k}: time per solve when one setup serves {k} solves")
     lim = p.get("mem_limit_bytes")
     extra = ("| `squeue --me`, `sacct` | the Slurm queue (the worker is a Slurm job) |" if mode == "slurm" else
-             "| `nvidia-smi` | the GPU |")
+             f"| `{gpu_smi()}` | the GPU |")
     note = "" if session == 1 else (
         f"\n**This is session {session}: you were relaunched.** Read `reasoning.md` and `sma status` "
         "first, then continue. If you were already done, write the final summary and `DONE`.")

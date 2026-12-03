@@ -1,11 +1,11 @@
-# Adastra (CINES) MI300A stack: system externals (module paths are
-# the same on login and compute nodes). `sma build` fills @*_PREFIX@ from the SMA_*_PREFIX variables of
-# machines/<profile>/env.sh (spack does not expand env variables in external paths).
+# Adastra (CINES) stack, MI250X or MI300A: system externals (module paths are the same on login and compute
+# nodes). `sma build` fills every @X@ from $SMA_X of machines/adastra/env.sh (spack does not expand env
+# variables in external paths): prefixes, the host CPU target (zen3 / zen4) and the GPU arch (gfx90a / gfx942).
 packages:
   all:
     # Concretized on the login node (compute nodes have no internet): pin the host target of the compute nodes.
     require:
-    - target=zen4
+    - target=@HOST_TARGET@
     providers:
       mpi: [cray-mpich]
   gcc:
@@ -22,7 +22,7 @@ packages:
   # GPU-aware Cray MPICH: +rocm amdgpu_target=... makes spack link libmpi_gtl_hsa (MPICH_GPU_SUPPORT_ENABLED=1).
   cray-mpich:
     externals:
-    - spec: cray-mpich@9.0.1 +rocm amdgpu_target=gfx942
+    - spec: cray-mpich@9.0.1 +rocm amdgpu_target=@GPU_ARCH@
       prefix: @MPI_PREFIX@
       # libmpi needs libfabric.so.1 + libpmi*: declared so spack puts their lib dirs on -L/-rpath
       # of every MPI user (an external without dependencies is a leaf).

@@ -40,5 +40,4 @@ spack:
     build_stage:
     - @STAGE_DIR@
     source_cache: @SMA_WORK@/spack-user/source-cache
-    build_jobs: @BUILD_JOBS@
   view: @SMA_WORK@/view

@@ -2,9 +2,8 @@
 # CPU job of the tools (conversion + analysis, concretization, driver builds): runs its arguments.
 # Submitted by sma with --job-name and --output; the account comes from SBATCH_ACCOUNT.
 # The compil / compil_h100 partitions are always full on Jean Zay: this CPU work runs in a SHARED one-GPU job
-# on an H100 node instead (same CPU and toolchain as the bench nodes). H100 nodes have no internet: the spack
-# sources must already be in the source cache (`spack -e $SMA_WORK/env fetch` on the login node after a
-# version change; sources of an unchanged stack are already there).
+# on an H100 node instead (same CPU and toolchain as the bench nodes). H100 nodes have no internet: `sma build`
+# downloads on the login node.
 #SBATCH -C h100
 #SBATCH --qos=qos_gpu_h100-dev
 #SBATCH --nodes=1

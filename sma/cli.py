@@ -1,4 +1,4 @@
-"""sma: the single command of solver-market-agentic (`sma-tools` is an alias kept for old campaigns).
+"""sma: the single command of solver-market-agentic.
 
 For people:
   campaign DIR         run an agent on a tuning campaign (--no-agent: only create it, to run decks by hand)
@@ -111,8 +111,8 @@ def cmd_build(a):
     from . import slurm
     from .build import build
     if (a.on != "cpu" or a.partition) and not a.drivers:
-        raise SystemExit("--on / --partition apply to `sma build --drivers` only (a full build needs a CPU job with "
-                         "internet access, then a GPU job)")
+        raise SystemExit("--on / --partition apply to `sma build --drivers` only (a full build is a CPU job, then a "
+                         "GPU job, with the downloads on this node)")
     return build(a.mode, a.rebuild, a.step, a.drivers, a.on, slurm.job_options(a))
 
 
@@ -144,7 +144,7 @@ def _campaign_dir_opt(a) -> Path | None:
 
 def cmd_derive(a):
     from .deck import DeckError
-    from .tools import derive
+    from .derive import derive
     cdir = _campaign_dir_opt(a)
     try:
         print(derive(a.base, a.out, a.set or [], a.unset or [], a.sweep or [], a.comment,
@@ -154,12 +154,12 @@ def cmd_derive(a):
 
 
 def cmd_runs(a):
-    from .tools import runs_table
+    from .runview import runs_table
     print(runs_table(_campaign(a).journal(), a.sort, a.valid, a.lib, a.grep))
 
 
 def cmd_show(a):
-    from .tools import compare_runs, find_run, show_run
+    from .runview import compare_runs, find_run, show_run
     c = _campaign(a)
     j = c.journal()
     e = find_run(j, a.run)
@@ -167,7 +167,8 @@ def cmd_show(a):
 
 
 def cmd_log(a):
-    from .tools import find_run, log_digest
+    from .logdigest import log_digest
+    from .runview import find_run
     c = _campaign(a)
     e = find_run(c.journal(), a.run)
     print(log_digest(c.dir / "runs" / e["id"] / "lib.log", a.top))
@@ -246,7 +247,8 @@ def main(argv=None):
     s.add_argument("--drivers", action="store_true", help="rebuild only the drivers")
     slurm.add_job_args(s, "the driver build job (with --drivers)")
     s.add_argument("--rebuild", action="store_true", help="uninstall the GPU stack first (needs SMA_ALLOW_REBUILD=1)")
-    s.add_argument("--step", choices=["concretize", "install", "drivers", "stack"], help=argparse.SUPPRESS)  # inside the jobs
+    s.add_argument("--step", choices=["bootstrap", "concretize", "fetch", "install", "drivers", "stack"],
+                   help=argparse.SUPPRESS)  # one step here (inside the jobs, or by hand)
     s.set_defaults(func=cmd_build)
 
     s = sub.add_parser("catalog", help="build the parameter catalogues from the installed libraries (GPU node)")
