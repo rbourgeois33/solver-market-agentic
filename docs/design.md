@@ -15,15 +15,8 @@ logging its reasoning. Results go, by an explicit command, to a public dataset o
   them); everything machine-specific is in `machines/<name>/`; nothing user-specific in the repository.
 
 ## Campaign parameters
-| parameter | default |
-|---|---|
-| budget (configurations) | 100 |
-| tolerance on the true relative residual | 1e-8 |
-| solves per setup k | 0 (solve time only) |
-| GPU memory limit | GPU capacity |
-| libraries | hypre, muelu, petsc |
-| Krylov families | cg, gmres, bicgstab |
-| AMG families | classical (C/F selection), aggregation |
+Budget, tolerance, solves per setup, memory limit, allowed libraries / Krylov / AMG families: options of
+`sma campaign` (defaults: `sma campaign --help`, docs/usage.md).
 
 ## Decisions
 | topic | decision |
