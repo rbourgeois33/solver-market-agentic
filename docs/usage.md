@@ -152,6 +152,17 @@ sma dataset publish                  # needs a write token: hf auth login (once)
 
 Details (contents, how the best is chosen, Hugging Face access): [dataset.md](dataset.md).
 
+## Another agent CLI
+
+The built-in agent is Claude Code (`--agent claude`, the default). Any other CLI agent (Codex, ...) runs with
+`--agent cmd:'TEMPLATE'`, where `{prompt_file}`, `{workdir}` and `{model}` are replaced (run through bash, in
+the campaign directory), e.g. `--agent cmd:'mycli --prompt-file {prompt_file}'`. Before that:
+
+- **log that CLI in yourself** (sma checks the login of Claude Code only): a CLI that is not logged in fails
+  each session, and the campaign ends after 2 sessions without a run; its output is in `transcripts/session-NN.jsonl` / `.err`;
+- it runs with **your full user rights**: the limits of "What the agent may do" (docs/design.md) are Claude
+  Code settings, so a `cmd:` agent could edit the record. `sma campaign` prints a warning.
+
 ## Limitations
 
 - **No comparison yet with library defaults or with a non-LLM search** (random search, Bayesian
@@ -176,6 +187,8 @@ Details (contents, how the best is chosen, Hugging Face access): [dataset.md](da
 | the campaign waits before the first run | the worker job is queued: `squeue --me` (the REASON column says why) |
 | `sbatch failed: ... account` | `export SBATCH_ACCOUNT=<project>` (Jean Zay: `<project>@h100`, list with `idrproj`) |
 | a job waits for a busy CPU partition | `--on gpu` (shared GPU node) or `--partition NAME`, on `prepare`, `build --drivers`, `dataset add-matrix` |
+| `Claude Code is not logged in on this node` (at start, or `end: agent not logged in ...` in a campaign) | run `claude`, then `/login`; check `claude auth status`; rerun the same `sma campaign` command (it resumes) |
+| a `cmd:` agent campaign ends at once: "2 consecutive sessions without a new run", 0 runs | read `transcripts/session-01.*`: often the CLI is not logged in |
 | the campaign seems stuck | the status line says whether the agent is thinking, using a tool, or waiting on a run (and whether the worker job is queued); details in `transcripts/session-NN.jsonl` |
 | a deck is "refused (not charged)" | `sma gpu-check DECK` says which value and why |
 | `--campaign DIR (or export SMA_CAMPAIGN=DIR) is required` | add `--campaign $C` or `export SMA_CAMPAIGN=$C` |

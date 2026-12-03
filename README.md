@@ -21,7 +21,10 @@ Example: a 2.6M-row 2D diffusion matrix on one H100, MueLu only. The agent went 
 
 - An account on **Jean Zay** (H100) or **Adastra** (MI250X or MI300A), with GPU hours. Other machines:
   [docs/machines.md](docs/machines.md).
-- **[Claude Code](https://claude.com/claude-code)** installed and logged in on the login node (`claude`).
+- **[Claude Code](https://claude.com/claude-code)** installed and **logged in** on the login node: `claude`, then
+  `/login`. Check with `claude auth status` (`"loggedIn": true`; logins expire). `sma campaign` refuses to
+  start without it, and stops if the login is lost mid-campaign (resume with the same command after `/login`).
+  Codex or another agent CLI: [docs/usage.md](docs/usage.md#another-agent-cli).
 - About 10 GB and 120k files (inodes) in a work directory, and 1-2 h for the build (once per machine).
 
 ## Install

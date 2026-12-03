@@ -142,3 +142,29 @@ def test_builtin_poisson_system(tmp_path):
     assert r["system"]["nrows"] == 1000 and r["system"]["nnz"] == 1000 * 7 - 6 * 100
     assert r["analysis"]["symmetry"]["numerically_symmetric"]
     assert prepare("poisson3d:10", "ones", str(tmp_path / "s"))["system"].get("skipped")  # same source: reused
+
+
+def test_session_error(tmp_path):
+    from sma.campaign import AUTH_ERROR, session_error
+    f = tmp_path / "s.jsonl"
+    f.write_text('{"type":"system"}\n{"type":"result","is_error":true,"api_error":"no_credential",'
+                 '"result":"Not logged in \u00b7 Please run /login"}\n')
+    assert session_error(f) == "Not logged in \u00b7 Please run /login" and AUTH_ERROR.search(session_error(f))
+    f.write_text('{"type":"result","is_error":false,"result":"done"}\n')
+    assert session_error(f) is None
+    assert session_error(tmp_path / "missing.jsonl") is None
+
+
+def test_check_claude(monkeypatch):
+    import subprocess
+    from sma import campaign
+    monkeypatch.setattr(campaign.shutil, "which", lambda c: "/bin/claude")
+    out = {"stdout": '{"loggedIn": false}'}
+    monkeypatch.setattr(campaign.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, out["stdout"], ""))
+    with pytest.raises(SystemExit, match="not logged in"):
+        campaign.check_claude()
+    out["stdout"] = '{"loggedIn": true}'
+    campaign.check_claude()
+    monkeypatch.setattr(campaign.shutil, "which", lambda c: None)
+    with pytest.raises(SystemExit, match="not found"):
+        campaign.check_claude()

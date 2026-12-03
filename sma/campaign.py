@@ -27,7 +27,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
+import shutil
 import signal
 import string
 import subprocess
@@ -141,6 +143,40 @@ def agent_cmd(agent: str, model: str | None, prompt_file: Path, settings_file: P
                                model=shlex.quote(model or ""))
         return ["bash", "-c", tpl]
     raise SystemExit(f"unknown agent {agent!r} (claude | cmd:TEMPLATE)")
+
+
+NOT_LOGGED_IN = "Claude Code is not logged in on this node: run `claude`, then `/login` (check: `claude auth status`)"
+AUTH_ERROR = re.compile(r"log ?in|auth|credential|api key|token", re.I)
+
+
+def check_claude() -> None:
+    """Before the first session: Claude Code is installed and logged in (`claude auth status`, no API call)."""
+    if not shutil.which("claude"):
+        raise SystemExit("claude (Claude Code) not found in PATH: install it (README, Requirements)")
+    try:
+        out = subprocess.run(["claude", "auth", "status"], capture_output=True, text=True, timeout=60).stdout
+        logged_in = json.loads(out).get("loggedIn")
+    except (subprocess.TimeoutExpired, ValueError, AttributeError) as e:
+        print(f"WARNING: could not read `claude auth status` ({e!r}); starting anyway", flush=True)
+        return
+    if not logged_in:
+        raise SystemExit(NOT_LOGGED_IN)
+
+
+def session_error(transcript: Path) -> str | None:
+    """The error a Claude Code session ended with (its `result` line has is_error), else None."""
+    try:
+        lines = transcript.read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") == "result":
+            return str(d.get("result") or d.get("api_error") or "error") if d.get("is_error") else None
+    return None
 
 
 # ------------------------------------------------------------------ worker on demand
@@ -325,6 +361,8 @@ def main(argv=None) -> int:
     if a.no_agent:
         print(f"campaign ready: {cdir} (budget {c.params['budget']}, used {c.used()})")
         return 0
+    if a.agent == "claude":
+        check_claude()
     if a.note is not None:
         (cdir / "note.md").write_text(a.note.strip() + "\n")
     system = Path(c.params["system"])
@@ -453,6 +491,12 @@ def main(argv=None) -> int:
             log(f"session {n} end: rc {s['rc']}, {s['new_runs']} new runs, used {c.used()}/{c.params['budget']}")
             if stopper.level:
                 break
+            err = session_error(tdir / f"session-{n:02d}.jsonl") if a.agent == "claude" else None
+            if err:
+                log(f"agent error: {err}")
+                if AUTH_ERROR.search(err):
+                    end_reason = f"agent not logged in or not authorized ({err}): {NOT_LOGGED_IN}"
+                    break
             if summary_only:
                 end_reason = "budget exhausted"
                 break
