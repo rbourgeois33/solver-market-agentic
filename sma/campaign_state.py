@@ -289,6 +289,11 @@ def _git_commit() -> str:
         return ""
 
 
+def history_lines(h: list[float], per_line: int = 10) -> list[str]:
+    """A residual history, `per_line` values per line."""
+    return [f"  it {i:>3}: " + " ".join(f"{v:.1e}" for v in h[i:i + per_line]) for i in range(0, len(h), per_line)]
+
+
 def history_summary(h: list | None, norm: str | None = None) -> str | None:
     """One line about a residual history (relative norms, entry k = iteration k): length, final value,
     the largest growth above the initial residual and non-monotone steps (e.g. CG on an inconsistent system)."""

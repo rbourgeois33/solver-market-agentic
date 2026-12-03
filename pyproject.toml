@@ -14,7 +14,6 @@ test = ["pytest"]
 
 [project.scripts]
 sma = "sma.cli:main"
-sma-tools = "sma.cli:main"   # old name
 
 [tool.setuptools.packages.find]
 include = ["sma*"]

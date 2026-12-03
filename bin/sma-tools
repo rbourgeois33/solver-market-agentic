@@ -1,3 +1,0 @@
-#!/bin/bash
-# Old name of `sma` (kept so that older campaigns and notes keep working): same command.
-exec "$(dirname "$(readlink -f "$0")")/sma" "$@"

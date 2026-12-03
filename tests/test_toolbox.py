@@ -6,7 +6,7 @@ import pytest
 import yaml
 
 from sma import deck as D
-from sma import tools as T
+from sma import derive as V, logdigest as L, runview as R
 
 BASE = """lib: petsc
 solver: cg
@@ -32,13 +32,13 @@ def load(p):
 
 
 def test_parse_value():
-    assert T.parse_value("1e-5") == 1e-5 and T.parse_value("2") == 2 and T.parse_value("true") is True
-    assert T.parse_value("") is None and T.parse_value("0,0.25,0,1.05") == "0,0.25,0,1.05"
-    assert T.parse_value("[1, 2]") == [1, 2]
+    assert V.parse_value("1e-5") == 1e-5 and V.parse_value("2") == 2 and V.parse_value("true") is True
+    assert V.parse_value("") is None and V.parse_value("0,0.25,0,1.05") == "0,0.25,0,1.05"
+    assert V.parse_value("[1, 2]") == [1, 2]
 
 
 def test_derive_replace_insert_unset(decks):
-    rep = T.derive(str(decks / "p01.yaml"), "p02.yaml",
+    rep = V.derive(str(decks / "p01.yaml"), "p02.yaml",
                    ["mg_levels_ksp_max_it=2", "mg_coarse_pc_type=svd", "ksp_rtol=9.5e-5", "log_view="],
                    ["pc_gamg_threshold"], [], None, decks)
     d = load(decks / "p02.yaml")
@@ -53,7 +53,7 @@ def test_derive_replace_insert_unset(decks):
 
 
 def test_derive_section_path_top_level_and_backend(decks):
-    T.derive(str(decks / "p01.yaml"), "m01.yaml", ["solver=minres", "nullspace=constant",
+    V.derive(str(decks / "p01.yaml"), "m01.yaml", ["solver=minres", "nullspace=constant",
              "mat_type=aijcusparse", "solver_params.pc_side=right"], [], [], "x", decks)
     d = load(decks / "m01.yaml")
     assert d["solver"] == "minres" and d["nullspace"] == "constant" and d["comment"] == "x"
@@ -61,10 +61,10 @@ def test_derive_section_path_top_level_and_backend(decks):
 
 
 def test_derive_sweep(decks):
-    T.derive(str(decks / "p01.yaml"), None, [], [], [["mg_levels_ksp_max_it", "1", "2", "3"]], None, decks)
+    V.derive(str(decks / "p01.yaml"), None, [], [], [["mg_levels_ksp_max_it", "1", "2", "3"]], None, decks)
     names = sorted(p.name for p in decks.glob("p01_*.yaml"))
     assert names == [f"p01_mg_levels_ksp_max_it{i}.yaml" for i in (1, 2, 3)]
-    T.derive(str(decks / "p01.yaml"), "s_{v0}_{v1}.yaml", [], [],
+    V.derive(str(decks / "p01.yaml"), "s_{v0}_{v1}.yaml", [], [],
              [["pc_gamg_threshold", "0", "0.01"], ["mat_type", "aijkokkos", "aijcusparse"]], None, decks)
     assert len(list(decks.glob("s_*.yaml"))) == 4
 
@@ -72,22 +72,22 @@ def test_derive_sweep(decks):
 def test_derive_refusals(decks, tmp_path):
     base = str(decks / "p01.yaml")
     with pytest.raises(D.DeckError, match="decks are written in"):
-        T.derive(base, str(tmp_path / "out.yaml"), ["ksp_rtol=1e-5"], [], [], None, decks)
-    T.derive(base, "p02.yaml", ["ksp_rtol=1e-5"], [], [], None, decks)
+        V.derive(base, str(tmp_path / "out.yaml"), ["ksp_rtol=1e-5"], [], [], None, decks)
+    V.derive(base, "p02.yaml", ["ksp_rtol=1e-5"], [], [], None, decks)
     with pytest.raises(D.DeckError, match="exists"):
-        T.derive(base, "p02.yaml", ["ksp_rtol=1e-6"], [], [], None, decks)
-    T.derive(base, "p02.yaml", ["ksp_rtol=1e-6"], [], [], None, decks, force=True)
+        V.derive(base, "p02.yaml", ["ksp_rtol=1e-6"], [], [], None, decks)
+    V.derive(base, "p02.yaml", ["ksp_rtol=1e-6"], [], [], None, decks, force=True)
     with pytest.raises(D.DeckError, match="not in the deck"):
-        T.derive(base, "p03.yaml", [], ["nope"], [], None, decks)
+        V.derive(base, "p03.yaml", [], ["nope"], [], None, decks)
     with pytest.raises(D.DeckError, match="ksp_type"):  # the result is validated
-        T.derive(base, "p04.yaml", ["ksp_type=gmres"], [], [], None, decks)
+        V.derive(base, "p04.yaml", ["ksp_type=gmres"], [], [], None, decks)
     assert not (decks / "p04.yaml").exists()
 
 
 def test_derive_hypre_existing_and_explicit(decks):
     (decks / "h01.yaml").write_text("lib: hypre\nsolver: pcg\nsolver_params: {MaxIter: 500, TwoNorm: 1}\n"
                                     "precond_params: {StrongThreshold: 0.25, RelaxType: 18}\n")
-    T.derive(str(decks / "h01.yaml"), "h02.yaml", ["StrongThreshold=0.5", "precond_params.AggNumLevels=1"],
+    V.derive(str(decks / "h01.yaml"), "h02.yaml", ["StrongThreshold=0.5", "precond_params.AggNumLevels=1"],
              [], [], None, decks)
     d = load(decks / "h02.yaml")
     assert d["precond_params"] == {"StrongThreshold": 0.5, "RelaxType": 18, "AggNumLevels": 1}
@@ -96,7 +96,7 @@ def test_derive_hypre_existing_and_explicit(decks):
 def test_ambiguous_key(decks):
     d = {"lib": "hypre", "solver": "pcg", "solver_params": {"PrintLevel": 1}, "precond_params": {"PrintLevel": 1}}
     with pytest.raises(D.DeckError, match="several places"):
-        T.resolve(d, "PrintLevel")
+        V.resolve(d, "PrintLevel")
 
 
 # ------------------------------------------------------------------ runs / show
@@ -117,24 +117,24 @@ def journal():
 
 
 def test_find_run(journal):
-    assert T.find_run(journal, "p01")["id"].endswith("cccccc")  # latest run of the deck
-    assert T.find_run(journal, "bbbbbb")["deck_file"] == "p02.yaml"
-    assert T.find_run(journal, "best")["deck_file"] == "p02.yaml"
+    assert R.find_run(journal, "p01")["id"].endswith("cccccc")  # latest run of the deck
+    assert R.find_run(journal, "bbbbbb")["deck_file"] == "p02.yaml"
+    assert R.find_run(journal, "best")["deck_file"] == "p02.yaml"
     with pytest.raises(SystemExit, match="several"):
-        T.find_run(journal, "20261201")
+        R.find_run(journal, "20261201")
 
 
 def test_runs_table(journal):
-    t = T.runs_table(journal, sort="cost")
+    t = R.runs_table(journal, sort="cost")
     lines = t.splitlines()
     assert "bbbbbb" in lines[1] and "cccccc" in lines[3]
-    assert len(T.runs_table(journal, valid_only=True).splitlines()) == 4
+    assert len(R.runs_table(journal, valid_only=True).splitlines()) == 4
 
 
 def test_show_and_compare(journal, tmp_path):
-    s = T.show_run(tmp_path, journal[1])
+    s = R.show_run(tmp_path, journal[1])
     assert "per solve: 30.00 30.00 30.00" in s and "grows to 2.0e+00 x r0 at it 1" in s
-    c = T.compare_runs(tmp_path, journal[0], journal[1])
+    c = R.compare_runs(tmp_path, journal[0], journal[1])
     assert "~ precond_params.mg_levels_ksp_max_it: 1 -> 2" in c and "do not overlap" in c
 
 
@@ -164,16 +164,16 @@ MatSolve             121 1.0 1.0000e-03 1.0 1.00e+05 1.0 0.0e+00 0.0e+00 0.0e+00
 def test_log_digests(tmp_path):
     p = tmp_path / "lib.log"
     p.write_text(MONITOR)
-    out = T.log_digest(p)
+    out = L.log_digest(p)
     assert "2 solves monitored" in out and "grows to 3.0e+00 x r0 at it 1" in out
     p.write_text(HYPRE)
-    out = T.log_digest(p)
+    out = L.log_digest(p)
     assert "1.0e-01 1.0e-03" in out and "2.8e+01" not in out
     p.write_text(LOG_VIEW)
-    out = T.log_digest(p)
+    out = L.log_digest(p)
     assert out.index("KSPSolve") < out.index("MatMult") and "HOST (GPU %F < 100): MatSolve" in out
     p.write_text("")
-    assert "empty" in T.log_digest(p)
+    assert "empty" in L.log_digest(p)
 
 
 MUELU = """lib: muelu
@@ -193,37 +193,37 @@ MUELU_CAT = {"muelu": [{"name": "smoother: type"}, {"name": "smoother: params"},
 
 
 def test_derive_muelu_nested_paths(decks, monkeypatch):
-    monkeypatch.setattr(T, "_catalog", lambda lib: MUELU_CAT)
+    monkeypatch.setattr(V, "_catalog", lambda lib: MUELU_CAT)
     d = yaml.safe_load(MUELU)
     # PARENT.KEY follows PARENT where it is in the deck (the --sweep that failed in a campaign)
-    assert T.resolve(d, "smoother: params.chebyshev: degree") == \
+    assert V.resolve(d, "smoother: params.chebyshev: degree") == \
         ("precond_params", "smoother: params", "chebyshev: degree")
-    assert T.resolve(d, "chebyshev: degree") == ("precond_params", "smoother: params", "chebyshev: degree")
+    assert V.resolve(d, "chebyshev: degree") == ("precond_params", "smoother: params", "chebyshev: degree")
     # a new Ifpack2-only key goes under "smoother: params"; a MueLu key to precond_params
-    assert T.resolve(d, "chebyshev: ratio eigenvalue") == \
+    assert V.resolve(d, "chebyshev: ratio eigenvalue") == \
         ("precond_params", "smoother: params", "chebyshev: ratio eigenvalue")
-    assert T.resolve(d, "coarse: type") == ("precond_params", "coarse: type")
+    assert V.resolve(d, "coarse: type") == ("precond_params", "coarse: type")
     # no "smoother: params" yet: created
     d2 = yaml.safe_load(MUELU)
     del d2["precond_params"]["smoother: params"]
-    assert T.resolve(d2, "relaxation: type") == ("precond_params", "smoother: params", "relaxation: type")
-    assert T.resolve(d2, "smoother: params.chebyshev: degree") == \
+    assert V.resolve(d2, "relaxation: type") == ("precond_params", "smoother: params", "relaxation: type")
+    assert V.resolve(d2, "smoother: params.chebyshev: degree") == \
         ("precond_params", "smoother: params", "chebyshev: degree")
     with pytest.raises(D.DeckError, match="not in the deck"):
-        T.resolve(d2, "smoother: params.chebyshev: degree", for_set=False)
+        V.resolve(d2, "smoother: params.chebyshev: degree", for_set=False)
     # split deck: an Ifpack2-only key needs its full path
     d3 = dict(yaml.safe_load(MUELU), split={"blocks": []})
     del d3["precond_params"]["smoother: params"]
     with pytest.raises(D.DeckError, match="full path"):
-        T.new_place(d3, "relaxation: type")
+        V.new_place(d3, "relaxation: type")
 
 
 def test_derive_muelu_nested_sweep(decks, monkeypatch):
-    monkeypatch.setattr(T, "_catalog", lambda lib: MUELU_CAT)
+    monkeypatch.setattr(V, "_catalog", lambda lib: MUELU_CAT)
     (decks / "m01.yaml").write_text(MUELU)
-    T.derive(str(decks / "m01.yaml"), "m_cheb{v}.yaml", [], [],
+    V.derive(str(decks / "m01.yaml"), "m_cheb{v}.yaml", [], [],
              [["smoother: params.chebyshev: degree", "1", "3"]], None, decks)
     assert load(decks / "m_cheb3.yaml")["precond_params"]["smoother: params"] == {"chebyshev: degree": 3}
-    T.derive(str(decks / "m01.yaml"), "m02.yaml", ["chebyshev: ratio eigenvalue=20"], [], [], None, decks)
+    V.derive(str(decks / "m01.yaml"), "m02.yaml", ["chebyshev: ratio eigenvalue=20"], [], [], None, decks)
     assert load(decks / "m02.yaml")["precond_params"]["smoother: params"] == \
         {"chebyshev: degree": 2, "chebyshev: ratio eigenvalue": 20}
