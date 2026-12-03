@@ -80,7 +80,8 @@ Keep `reasoning.md` up to date, in this structure:
 1. **Analysis**: what the matrix is and what it implies for the methods.
 2. **Plan**: how you will spend the budget.
 3. One section per batch: **hypotheses -> runs (ids) -> results -> conclusions**. Write the hypotheses
-   before running, the conclusions after.
+   before running, the conclusions after. Every table of runs has a column with the peak GPU memory in GiB
+   (`gpu_mem_peak_GiB` after `sma run`, column `memGiB` of `sma runs`), next to the cost and iterations.
 4. **Final summary** (when you stop): the best configuration and why it wins, what did not work and
    why, ideas left untried, build suggestions.
 

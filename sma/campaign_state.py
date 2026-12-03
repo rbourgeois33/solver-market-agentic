@@ -314,6 +314,8 @@ def short(entry: dict, campaign: Campaign) -> dict:
     out = {"id": entry["id"], "valid": entry["valid"], "charged": entry.get("charged", True),
            "cost_s": entry["cost"], "mem_ok": entry["mem_ok"]}
     out.update({k: r[k] for k in keys if k in r and r[k] not in ("", None)})
+    if r.get("gpu_mem_peak_bytes"):  # readable next to the bytes (reasoning.md tables quote it)
+        out["gpu_mem_peak_GiB"] = round(r["gpu_mem_peak_bytes"] / 2**30, 2)
     rows, nnz = r.get("level_rows") or [], r.get("level_nnz") or []
     if rows and len(rows) == len(nnz):  # finest first
         out["hierarchy"] = [f"L{i}: {int(n):,} rows, {int(z):,} nnz, {z / n:.1f}/row" if n else f"L{i}: 0 rows"

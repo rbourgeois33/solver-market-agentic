@@ -339,7 +339,8 @@ def runs_table(journal: list[dict], sort: str = "time", valid_only: bool = False
                 or rx.search(json.dumps(e.get("deck", {})))]
     if sort == "cost":
         rows = sorted(rows, key=lambda e: (not e.get("valid"), e.get("cost") if e.get("cost") is not None else 1e99))
-    head = f"{'id':22} {'deck':14} {'lib':5} {'solver':8} {'ok':3} {'cost ms':>8} {'its':>4} {'relres':>7} {'opc':>5}  reason / why"
+    head = (f"{'id':22} {'deck':14} {'lib':5} {'solver':8} {'ok':3} {'cost ms':>8} {'its':>4} {'relres':>7} {'opc':>5} "
+            f"{'memGiB':>6}  reason / why")
     out = [head]
     for e in rows:
         r, dk = e.get("result") or {}, e.get("deck") or {}
@@ -347,11 +348,17 @@ def runs_table(journal: list[dict], sort: str = "time", valid_only: bool = False
         opc = r.get("operator_complexity")
         line = (f"{e['id']:22} {e.get('deck_file', '')[:14]:14} {dk.get('lib', '')[:5]:5} {str(dk.get('solver', ''))[:8]:8} "
                 f"{ok:3} {_ms(e.get('cost')):>8} {str(r.get('iterations', '-')):>4} {_e(r.get('true_relres')):>7} "
-                f"{(f'{opc:.2f}' if isinstance(opc, (int, float)) and opc == opc else '-'):>5}  "
+                f"{(f'{opc:.2f}' if isinstance(opc, (int, float)) and opc == opc else '-'):>5} {_gib(r):>6}  "
                 f"{_reason(r)[:28]} | {e.get('why', '')[:why_width]}")
         out.append(line)
     out.append(f"({len(rows)} runs; n/c = not charged; sma show ID|DECK for details)")
     return "\n".join(out)
+
+
+def _gib(r: dict) -> str:
+    """Peak GPU memory of a run (all processes on its GPU, the matrix included) in GiB, '-' when unknown."""
+    m = r.get("gpu_mem_peak_bytes")
+    return f"{m / 2**30:.2f}" if m else "-"
 
 
 def _hist_lines(h: list[float], per_line: int = 10) -> list[str]:

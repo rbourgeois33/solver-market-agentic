@@ -134,7 +134,7 @@ def table(c: Campaign, rows: list[dict], out: Path, top: int = 15) -> None:
             b = min(v, key=lambda r: r["cost"])
             lines.append(f"| {LIB_LABEL[lib]} | {ms(b['cost'])} | {b['its']} | {b['n']} | [{b['id']}](runs/{b['id']}/deck.yaml) |")
     lines += ["", f"## Top {top} configurations", "",
-              "| rank | # | library | solver | split | cost (ms) | setup (ms) | solve (ms) | its | op cx | GPU mem (GB) | why |",
+              "| rank | # | library | solver | split | cost (ms) | setup (ms) | solve (ms) | its | op cx | GPU mem (GiB) | why |",
               "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for i, r in enumerate(sorted([r for r in rows if r["valid"]], key=lambda r: r["cost"])[:top], 1):
         mem = f"{r['mem'] / 2**30:.1f}" if r["mem"] else ""
