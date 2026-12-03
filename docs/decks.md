@@ -117,10 +117,11 @@ Solver advice for singular systems:
   GPU); hypre: `CycleRelaxType:3` set to a smoother (e.g. 18, l1-Jacobi) with `CycleNumSweeps:3` a few sweeps
   instead of the default Gaussian elimination (`sma params hypre --grep "Cycle(Relax|NumSweeps)"`); MueLu:
   `"coarse: type"` a smoother (e.g. `RELAXATION` / `CHEBYSHEV`) rather than a direct solver.
-- **PETSc `nullspace: constant`** (top-level deck key) attaches the constant vector as the null space AND the
-  transpose null space of A: KSP removes the constant from b and from the iterates. It is what PETSc needs
-  for an inconsistent b; `ksp_constant_null_space` alone (right null space only) can end with
-  `DIVERGED_INDEFINITE_PC` on such a b.
+- **PETSc `nullspace: constant`** (top-level deck key): the driver removes the constant from b (inside the
+  timed solve) and attaches it as the null space of A, so KSP removes it from the iterates. It is what PETSc
+  needs for an inconsistent b; `ksp_constant_null_space` alone (right null space only, b not projected) can
+  end with `DIVERGED_INDEFINITE_PC` on such a b. (Not attached as the transpose null space: PETSc would then
+  copy and project the right-hand side of every inner smoother solve too, very slow with `vec_type: kokkos`.)
 - **CG on an inconsistent b** (one that was not projected) may grow the residual by orders of magnitude
   before converging again (watch the residual history); MINRES / GMRES are robust there but cost more per
   iteration.

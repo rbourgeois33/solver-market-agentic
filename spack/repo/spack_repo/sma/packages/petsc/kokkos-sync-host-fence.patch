@@ -1,0 +1,21 @@
+--- a/include/petsc/private/kokkosimpl.hpp
++++ b/include/petsc/private/kokkosimpl.hpp
+@@ -136,11 +136,14 @@
+   if (v_dual.need_sync_host()) {
+     PetscCallCXX(v_dual.sync_host(exec));
+     if (!std::is_same_v<DefaultMemorySpace, HostMirrorMemorySpace>) PetscCall(PetscLogGpuToCpu(bytes));
++    PetscCallCXX(exec.fence()); // the copy (or, with shared memory, a kernel writing v_d) is asynchronous
++  } else if (std::is_same_v<DefaultMemorySpace, HostMirrorMemorySpace>) {
++    // v_d and v_h share the same memory (as on AMD MI300A): no sync_host is needed, but v_d might be being
++    // populated by some async kernel, and we need to finish it.
++    PetscCallCXX(exec.fence());
+   }
+-  // even if v_d and v_h share the same memory (as on AMD MI300A) and thus we don't need to sync_host,
+-  // we still need to fence the execution space as v_d might being populated by some async kernel,
+-  // and we need to finish it.
+-  PetscCallCXX(exec.fence());
++  // Otherwise the host copy is up to date and no kernel writes it: no fence. An unconditional fence here costs
++  // one cudaStreamSynchronize per call, e.g. per MatGetRow() on a MATSEQAIJKOKKOS matrix (GAMG's host loops).
+   PetscFunctionReturn(PETSC_SUCCESS);
+ }
+ 

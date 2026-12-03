@@ -145,15 +145,20 @@ struct PetscDriver {
     KSP ksp = nullptr;
     PC pc = nullptr;
     bool first = true;
-    // deck `nullspace: constant`: the constant vector as null space AND transpose null space of A, so KSPSolve
-    // removes the incompatible constant component from b and from the iterates (A is cached: detached after the run)
+    // deck `nullspace: constant`: the constant vector is removed from b by this driver, in the timed region of
+    // every solve (from a copy b0 of the original b), and set as the null space of A, so that KSP removes it from
+    // the iterates (A is cached: detached after the run). Not as the transpose null space: with it, PETSc's
+    // KSPSolve duplicates, copies and projects its right-hand side on EVERY KSPSolve, including each smoother
+    // solve on the finest level (same matrix); with VecKokkos each duplicate zero-initialises host and device
+    // arrays and fences (PETSc 3.26: 213 ms instead of 43 ms per solve on an 8M-row GAMG case).
     const bool nullspace = rq.get("nullspace") == "constant";
+    MatNullSpace ns = nullptr;
+    Vec b0 = nullptr;
     if (nullspace) {
-      MatNullSpace ns;
       ck(MatNullSpaceCreate(PETSC_COMM_WORLD, PETSC_TRUE, 0, nullptr, &ns), "MatNullSpaceCreate");
       ck(MatSetNullSpace(A, ns), "MatSetNullSpace");
-      ck(MatSetTransposeNullSpace(A, ns), "MatSetTransposeNullSpace");
-      MatNullSpaceDestroy(&ns);
+      ck(VecDuplicate(b, &b0), "VecDuplicate");
+      ck(VecCopy(b, b0), "VecCopy");
     }
     auto release = [&] {
       if (ksp) KSPDestroy(&ksp);
@@ -195,6 +200,10 @@ struct PetscDriver {
       if (i < 0) ck(KSPSetResidualHistory(ksp, hist.data(), (PetscCount)hist.size(), PETSC_TRUE), "KSPSetResidualHistory");
       gpu::sync();
       double t0 = now();
+      if (nullspace) {
+        ck(VecCopy(b0, b), "VecCopy");
+        ck(MatNullSpaceRemove(ns, b), "MatNullSpaceRemove");
+      }
       ck(KSPSolve(ksp, b, x), "KSPSolve");
       gpu::sync();
       double tv = now() - t0;
@@ -280,7 +289,8 @@ struct PetscDriver {
     VecDestroy(&b);
     if (nullspace) {
       MatSetNullSpace(A, nullptr);
-      MatSetTransposeNullSpace(A, nullptr);
+      MatNullSpaceDestroy(&ns);
+      VecDestroy(&b0);
     }
     if (own_mat) MatDestroy(&A);
     ck(PetscOptionsClear(nullptr), "PetscOptionsClear");

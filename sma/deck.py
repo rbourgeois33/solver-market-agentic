@@ -69,8 +69,8 @@ def validate(d: dict, nrows: int | None = None) -> dict:
         if d["lib"] != "petsc":
             raise DeckError("nullspace: is a PETSc deck key (hypre and MueLu have no null-space attachment)")
         if d["nullspace"] != "constant":
-            raise DeckError("nullspace: the only value is `constant` (the constant vector as right and left "
-                            "null space: KSP removes it from b and from the iterates)")
+            raise DeckError("nullspace: the only value is `constant` (the constant vector is removed from b "
+                            "and, as null space of A, from the iterates)")
     if d["lib"] == "petsc":
         _validate_petsc(d)
     _validate_split(d, nrows)
