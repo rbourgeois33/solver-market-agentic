@@ -1,8 +1,8 @@
 # Jean Zay (IDRIS) H100 stack: system externals.
 # Template: `sma build` fills @*_PREFIX@ from the SMA_*_PREFIX variables set by
 # machines/jean-zay/env.sh (spack does not expand env variables in external paths), because the
-# arch/h100 module paths differ between the login node and the H100/compil_h100 nodes.
-# => concretize and build ON compil_h100 or an H100 node, never on the login node.
+# arch/h100 module paths differ between the login node and the H100 nodes.
+# => concretize and build on an H100 node (machines/jean-zay/cpu.slurm), never on the login node.
 packages:
   all:
     providers:
