@@ -74,6 +74,8 @@ def settings(cdir: Path, system: Path, mode: str) -> dict:
     # cannot be allowed by a prefix rule: they go inside `sma shell '...'` (bwrap, writes only in
     # decks/ and work/), as do sed/awk/python/find, which could write anywhere if allowed directly.
     allow = ["Bash(sma:*)"] + [f"Bash({c}:*)" for c in READ_ONLY_CMDS]
+    # TODO(AMD): mode local only allows/documents nvidia-smi; an AMD machine in mode local needs rocm-smi here
+    # and in prompt() (mode local is not used yet: both clusters run in mode slurm).
     allow += ["Bash(squeue:*)", "Bash(sacct:*)"] if mode == "slurm" else ["Bash(nvidia-smi:*)"]
     for r in read_roots_:
         allow.append(f"Read({a(r)})")  # the path itself (e.g. Grep rooted at a directory)

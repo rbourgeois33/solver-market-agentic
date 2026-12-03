@@ -63,12 +63,10 @@ def _cmd(args: list[str]) -> str:
 
 
 def gpu_env() -> dict:
-    """GPU driver version, recorded with every result: gpu_driver (NVIDIA or AMD kernel driver), plus for NVIDIA
-    the CUDA version the driver supports (the GPU toolkit the drivers were built with is in
-    $SMA_WORK/env/stack.json)."""
-    nv = parse_nvidia_smi(_cmd(["nvidia-smi"]))
-    drv = nv["nvidia_driver"] or parse_rocm_smi(_cmd(["rocm-smi", "--showdriverversion"]))
-    return {"host": socket.gethostname(), "gpu_driver": drv, **nv}
+    """GPU kernel driver version (NVIDIA or AMD), recorded with every result as gpu_driver (the GPU toolkit the
+    drivers were built with is in $SMA_WORK/env/stack.json)."""
+    drv = parse_nvidia_smi(_cmd(["nvidia-smi"])) or parse_rocm_smi(_cmd(["rocm-smi", "--showdriverversion"]))
+    return {"host": socket.gethostname(), "gpu_driver": drv}
 
 
 def parse_rocm_smi(text: str) -> str | None:
@@ -77,11 +75,10 @@ def parse_rocm_smi(text: str) -> str | None:
     return m and m.group(1)
 
 
-def parse_nvidia_smi(text: str) -> dict:
-    """{nvidia_driver, cuda_driver_api} from the header of plain `nvidia-smi` (None when absent)."""
-    drv = re.search(r"Driver Version:\s*([\d.]+)", text)
-    cuda = re.search(r"CUDA Version:\s*([\d.]+)", text)
-    return {"nvidia_driver": drv and drv.group(1), "cuda_driver_api": cuda and cuda.group(1)}
+def parse_nvidia_smi(text: str) -> str | None:
+    """NVIDIA driver version from the header of plain `nvidia-smi` (None when absent)."""
+    m = re.search(r"Driver Version:\s*([\d.]+)", text)
+    return m and m.group(1)
 
 
 class InfraError(RuntimeError):

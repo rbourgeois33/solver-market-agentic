@@ -16,7 +16,7 @@ No hypotheses, comments or reasoning: decks and measurements only.
 | file | content |
 |---|---|
 | `best.jsonl` | best valid configuration per (matrix, GPU, k, tol): `time_per_solve_ms`, `iterations`, `setup_ms`, deck |
-| `runs.jsonl` | every configuration run, valid or not (`error` says why), same readable columns first; `node` (exclusive or shared), `cuda`, `nvidia_driver`, `gpu_toolkit` (e.g. `hip 6.4.3`), `gpu_driver` (NVIDIA or AMD), `stack` (version and spack hash of each library) |
+| `runs.jsonl` | every configuration run, valid or not (`error` says why), same readable columns first; `node` (exclusive or shared), `gpu_toolkit` (e.g. `cuda 12.8.0`, `hip 6.4.3`), `gpu_driver` (NVIDIA or AMD kernel driver), `stack` (version and spack hash of each library) |
 | `matrices.jsonl`, `matrices/<name>/` | `A.mtx.gz` (MatrixMarket), `b.mtx.gz` (or rhs `ones`), `A.csr` + `b.vec` (binary, `sma/csr_io.py`), `info.json` (origin, blocks, analysis) |
 | `best/<matrix>/<gpu>/k<k>_tol<tol>.yaml` | the best deck, runnable with `sma run` |
 | `excluded_runs.json` | runs never added, with the reason (they measured something else than their deck: driver bugs fixed since) |

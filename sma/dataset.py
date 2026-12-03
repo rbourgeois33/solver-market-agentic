@@ -37,8 +37,8 @@ DEFAULT_REPO = "moletteremi/solver-market-agentic-database"   # the project's pu
 RUN_FIELDS = ["matrix", "gpu", "k", "tol", "lib", "lib_version", "solver", "deck", "valid", "cost_s",
               "t_setup_median", "t_setup_min", "t_setup_max", "t_solve_median", "t_solve_min", "t_solve_max",
               "iterations", "true_relres", "gpu_mem_peak_bytes", "operator_complexity", "grid_complexity",
-              "levels", "level_rows", "level_nnz", "error", "setup_repeats", "solve_repeats", "node", "cuda",
-              "nvidia_driver", "gpu_toolkit", "gpu_driver", "stack", "date", "run_id", "campaign", "sma_commit"]
+              "levels", "level_rows", "level_nnz", "error", "setup_repeats", "solve_repeats", "node",
+              "gpu_toolkit", "gpu_driver", "stack", "date", "run_id", "campaign", "sma_commit"]
 
 
 def _toolkit(stack: dict | None) -> str | None:
@@ -324,9 +324,8 @@ def add_campaign(campaign: str, ds_dir: str) -> tuple[int, int]:
                "error": scrub(r.get("error") or "")[:2000],
                "setup_repeats": params.get("setup_repeats"), "solve_repeats": params.get("solve_repeats"),
                # node: exclusive | shared (shared-node timings are noisier: the best only when no exclusive run exists)
-               "node": e.get("node"), "cuda": ((e.get("stack") or {}).get("cuda") or {}).get("version"),
-               "nvidia_driver": r.get("nvidia_driver"), "gpu_toolkit": _toolkit(e.get("stack")),
-               "gpu_driver": r.get("gpu_driver") or r.get("nvidia_driver"), "stack": e.get("stack"),
+               "node": e.get("node"), "gpu_toolkit": _toolkit(e.get("stack")),
+               "gpu_driver": r.get("gpu_driver"), "stack": e.get("stack"),
                "date": when.isoformat() if when else None, "run_id": e["id"], "campaign": cdir.name,
                "sma_commit": e.get("sma_commit") or ""}
         rows.append({k: row.get(k) for k in RUN_FIELDS})

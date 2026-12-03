@@ -115,7 +115,8 @@ def test_slurm_state_without_accounting(tmp_path, monkeypatch):
 def test_nvidia_smi_header():
     from sma.worker.dispatcher import parse_nvidia_smi
     h = "| NVIDIA-SMI 570.86.15     Driver Version: 570.86.15     CUDA Version: 12.8     |"
-    assert parse_nvidia_smi(h) == {"nvidia_driver": "570.86.15", "cuda_driver_api": "12.8"}
+    assert parse_nvidia_smi(h) == "570.86.15"
+    assert parse_nvidia_smi("") is None
 
 
 def test_dataset_best_ignores_shared_node_runs(tmp_path):
