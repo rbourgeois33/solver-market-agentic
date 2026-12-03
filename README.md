@@ -4,7 +4,8 @@ A toolbox that lets an AI agent (Claude Code) find the fastest **GPU** solver fo
 `Ax = b`: a Krylov method plus an algebraic multigrid (AMG) preconditioner, chosen and tuned among three
 libraries built on your machine. The tools enforce a budget of configurations, measure each one on a GPU
 node, check the true residual, and record why the agent tried it. You get the fastest valid configuration
-as a runnable file.
+as a deck (`best.yaml`): the library's own parameter names, ready to re-run with `sma run` or to copy into
+your code.
 
 | library | AMG | Krylov | GPU backend |
 |---|---|---|---|
