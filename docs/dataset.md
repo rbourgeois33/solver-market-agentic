@@ -8,9 +8,9 @@ sma only downloads from it.
 
 | file | content |
 |---|---|
-| `README.md` | dataset card: the matrix table (size, origin, application input deck, decks) |
-| `matrices.jsonl` | one row per matrix: `name`, `nrows`, `nnz`, `origin`, `files`, `csr_bytes`, `system_sha256`, properties (symmetry, signs, bandwidth), the application's input deck and decks when known |
-| `matrices/<name>/` | `A.csr` + `b.vec` (binary, `sma/csr_io.py`), `A.mtx.gz` (MatrixMarket), the right-hand side (`b.mtx.gz` or `ones`), `info.json` (the `matrices.jsonl` row + the analysis), optional decks (`*.yaml`, e.g. the application's own solver per GPU vendor) |
+| `README.md` | dataset card: the matrix table (size, origin, decks) |
+| `matrices.jsonl` | one row per matrix: `name`, `nrows`, `nnz`, `origin` (application, version, discretization, test case), `files`, `csr_bytes`, the application's solver as decks when known, properties (symmetry, signs, bandwidth) |
+| `matrices/<name>/` | `A.csr` + `b.vec` (binary, `sma/csr_io.py`), `A.mtx.gz` (MatrixMarket), the right-hand side (`b.mtx.gz` or `ones`), `info.json` (the `matrices.jsonl` row + `system_sha256` + the analysis), optional decks (`*.yaml`, e.g. the application's own solver per GPU vendor) |
 
 ## Getting a matrix
 
