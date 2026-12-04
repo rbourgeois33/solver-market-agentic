@@ -3,7 +3,7 @@
 ## Goal
 Given a matrix, an rhs and campaign constraints, an agent (Claude or another CLI agent) tunes Krylov + AMG
 (MueLu, BoomerAMG, GAMG) on GPU libraries built on the target machine, under a budget of N configurations,
-logging its reasoning. Results go, by an explicit command, to a public dataset of matrices and configurations.
+logging its reasoning. Matrices can come from a public dataset (Hugging Face), maintained by hand.
 
 ## Principles
 - **Tune for the hardware you run on**: libraries are built on the benchmark node, configurations are measured there.
@@ -29,7 +29,7 @@ Budget, tolerance, solves per setup, memory limit, allowed libraries / Krylov / 
 | Half precision | MueLu `"half precision"` implemented in the driver (float A + float hierarchy + double/float wrapper in the double Belos solve), the way the Stratimikos adapter does it (`CreateTpetraPreconditioner` ignores the key). |
 | Blocks | fields numbered one after the other: the analysis proposes contiguous row blocks (generic names b0, b1, ...); a deck may give a `split:` and use native block preconditioners: PETSc fieldsplit, hypre additive block-Jacobi (one BoomerAMG per block, in the driver), MueLu through Teko. |
 | Commands | one command, `sma`: subcommands for people (campaign, dataset, prepare, build, worker) and the toolbox the agent uses (run, status, params, ...). |
-| Dataset | separate from campaigns (`sma dataset`, docs/dataset.md): a campaign never writes to it. Application-agnostic: users bring their matrices (MatrixMarket / PETSc binary) and name them; the tool generates none (except the built-in Poisson test matrices of `sma prepare`, for trying it). Contents: matrices (mtx.gz + binary + info), every run, best per (matrix, GPU, k, tol) among exclusive-node runs; no hypotheses or reasoning. Public on Hugging Face (CC-BY-4.0), published by an explicit command; local paths stripped. |
+| Dataset | public matrices on Hugging Face (CC-BY-4.0, docs/dataset.md): binary + mtx.gz + info, and optional decks (e.g. the application's own solver per GPU vendor). Maintained by hand; sma only downloads (`sma dataset get NAME`, sha256-checked). A campaign never writes to it. |
 | Hierarchy visibility | every result has the rows/nnz of each level (all three libraries); `runs/<id>/lib.log` keeps the library's own output of that run. |
 | Ordering | the system is benchmarked in the application's ordering: no reordering (RCM etc.), since the application solves in its own ordering. |
 | Agent shell | `sma shell 'SCRIPT'`: shell scripts (loops, sed, python) run under bubblewrap, writable only in the campaign's `decks/` and `work/`, no network; the record stays read-only. (Claude Code's own sandbox needs socat, which clusters often lack.) |
@@ -46,7 +46,7 @@ Budget, tolerance, solves per setup, memory limit, allowed libraries / Krylov / 
 | Agent launch | `sma campaign`: `--agent claude` runs `claude -p` (model = `--model`) with `prompts/agent.md` filled in, in the campaign directory, permission mode dontAsk + generated settings, no user settings; `--agent cmd:'<template>'` for any other CLI agent. `--no-agent` only creates the campaign (configurations run by hand). |
 | Agent permissions | Claude Code settings written per campaign (`sma/campaign.py`, `settings`); what they allow: below, "What the agent may do". Read-only shell commands are allowlisted by prefix, so no command that takes an output-file argument is on the list (`sort -o`, `uniq IN OUT` would bypass the Edit rules that protect the record); those run in `sma shell`. A `cmd:` agent gets no such limits (warned at start). |
 | Live status | `sma campaign` prints one line per thinking spell, tool call (full command) and run (with its journal result), plus a live line refreshed every 0.5 s (with the worker job's phase while a run waits), read from the agent's transcript, the queue files and the journal, no Slurm query (`sma/status.py`); the same lines and run phases go to orchestrator.log. |
-| Job targets | commands that submit a CPU job (`prepare`, `build --drivers`, `dataset add-matrix`) take `--on cpu\|gpu` (the machine's cpu.slurm or gpu.slurm) and `--partition NAME`; partition names stay in the machine profile. Node shapes that vary inside one machine (Adastra MI250X / MI300A) come from `SMA_SBATCH_CPU/GPU/BUILD` in env.sh. |
+| Job targets | commands that submit a CPU job (`prepare`, `build --drivers`) take `--on cpu\|gpu` (the machine's cpu.slurm or gpu.slurm) and `--partition NAME`; partition names stay in the machine profile. Node shapes that vary inside one machine (Adastra MI250X / MI300A) come from `SMA_SBATCH_CPU/GPU/BUILD` in env.sh. |
 | Sessions | relaunched until: `DONE` (agent's early stop, with its reason), budget spent (+ a summary-only session if needed), 2 consecutive sessions without a run, or `--max-sessions`. Transcripts kept. |
 | Worker on demand | started by the orchestrator when a request is pending and no worker is alive; exits after `--idle-timeout` (10 min); each job ≤ `--worker-time`. `sma run` waits for it under the orchestrator. Stopped at the end in all cases. |
 | Final outputs | `index.md`, `report.png` (log evolution), `report.md` (ranking, failures, every configuration linked to `runs/<id>/`), `best.yaml`, `reasoning.md` (final summary), `suggestions.md`, `transcripts/`. |
@@ -119,7 +119,7 @@ sma/             Python package
   campaign_state.py budget, journal, cost, one run        deck.py      deck validation, families, translation
   gpu.py, gpu_support.yaml  GPU-only rules                convert.py, csr_io.py  matrix files -> binary CSR
   analyze.py       matrix properties, blocks, hints       catalog.py, srcscan.py parameter catalogues
-  report.py        chart + table                          dataset.py, dataset_cli.py  the public dataset
+  report.py        chart + table                          dataset.py, dataset_cli.py  sma dataset get
   status.py        the live status line of sma campaign   shell.py     sma shell (bubblewrap)
   derive.py        sma derive                             runview.py   sma runs / show
   logdigest.py     sma log

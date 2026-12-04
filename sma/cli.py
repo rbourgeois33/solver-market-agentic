@@ -2,7 +2,7 @@
 
 For people:
   campaign DIR         run an agent on a tuning campaign (--no-agent: only create it, to run decks by hand)
-  dataset COMMAND      the public dataset: pull, get, add-matrix, add-campaign, build, publish
+  dataset get NAME     download a matrix of the public dataset (Hugging Face) as a system
   prepare MATRIX       matrix file -> system directory (binary CSR + analysis)
   build                build the libraries, the drivers and the parameter catalogues on this machine
   worker ACTION        start / stop / status of the GPU worker of a campaign

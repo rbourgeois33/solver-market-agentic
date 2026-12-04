@@ -20,7 +20,7 @@ structure). The right-hand side is all ones unless you give `--rhs FILE`. The sy
 Where it runs: by default in a CPU job (the machine's `cpu.slurm`) and waits for it. `--on gpu` uses a GPU job
 instead (`gpu.slurm`: one GPU, shared node), e.g. when the CPU partition is busy; `--partition NAME`
 overrides the partition of that job script; `--mode local` runs it here (fine for small matrices). The same
-options exist for `sma build --drivers` and `sma dataset add-matrix`.
+options exist for `sma build --drivers`.
 
 `sma campaign` starts the agent, starts a GPU worker job when the agent submits its first configuration,
 relaunches the agent if a session ends early, stops the worker at the end and writes the final report.
@@ -136,21 +136,14 @@ to the budget; the rules and their evidence are in [decks.md](decks.md#gpu-only)
 
 ## The public dataset
 
-Matrices, every configuration benchmarked on them per GPU, and the best one:
+Matrices saved from applications, with their origin and, when known, the application's own solver as decks:
 <https://huggingface.co/datasets/moletteremi/solver-market-agentic-database> (CC-BY-4.0).
 
 ```bash
-sma dataset pull                     # the tables and matrix info -> $SMA_WORK/dataset (no matrix files)
 sma dataset get NAME                 # one matrix -> $SMA_WORK/data/NAME, ready for sma campaign
-
-# add your matrix and your results, then publish
-sma dataset add-matrix my_matrix.mtx --name my_case_1M --origin "my code, 3D pressure Poisson, P1 FEM"
-sma campaign $SMA_WORK/campaigns/my_case_1M --system $SMA_WORK/data/my_case_1M --budget 40
-sma dataset add-campaign $SMA_WORK/campaigns/my_case_1M
-sma dataset publish                  # needs a write token: hf auth login (once)
 ```
 
-Details (contents, how the best is chosen, Hugging Face access): [dataset.md](dataset.md).
+Details: [dataset.md](dataset.md).
 
 ## Another agent CLI
 
@@ -186,7 +179,7 @@ the campaign directory), e.g. `--agent cmd:'mycli --prompt-file {prompt_file}'`.
 | a run says a driver cannot start | read `$C/queue/drivers/<lib>.stderr.log`; rebuild the drivers: `sma build --drivers` |
 | the campaign waits before the first run | the worker job is queued: `squeue --me` (the REASON column says why) |
 | `sbatch failed: ... account` | `export SBATCH_ACCOUNT=<project>` (Jean Zay: `<project>@h100`, list with `idrproj`) |
-| a job waits for a busy CPU partition | `--on gpu` (shared GPU node) or `--partition NAME`, on `prepare`, `build --drivers`, `dataset add-matrix` |
+| a job waits for a busy CPU partition | `--on gpu` (shared GPU node) or `--partition NAME`, on `prepare`, `build --drivers` |
 | `Claude Code is not logged in on this node` (at start, or `end: agent not logged in ...` in a campaign) | run `claude`, then `/login`; check `claude auth status`; rerun the same `sma campaign` command (it resumes) |
 | a `cmd:` agent campaign ends at once: "2 consecutive sessions without a new run", 0 runs | read `transcripts/session-01.*`: often the CLI is not logged in |
 | the campaign seems stuck | the status line says whether the agent is thinking, using a tool, or waiting on a run (and whether the worker job is queued); details in `transcripts/session-NN.jsonl` |

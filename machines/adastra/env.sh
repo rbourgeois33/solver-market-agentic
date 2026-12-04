@@ -39,7 +39,7 @@ export SPACK_USER_CONFIG_PATH=$SMA_WORK/spack-user
 export SPACK_USER_CACHE_PATH=$SMA_WORK/spack-user/cache
 export SPACK_DISABLE_LOCAL_CONFIG=1
 [ -f $SMA_WORK/spack/share/spack/setup-env.sh ] && . $SMA_WORK/spack/share/spack/setup-env.sh
-# Hugging Face CLI (`hf`, for sma dataset): this python module has huggingface_hub.
+# Hugging Face CLI (`hf`, for sma dataset get): this python module has huggingface_hub.
 export SMA_HF_SETUP="module load python/3.12.1"
 # Test-only Python packages (pytest), installed with: pip install --target $SMA_WORK/pylib pytest
 export PYTHONPATH=$SMA_WORK/pylib${PYTHONPATH:+:$PYTHONPATH}

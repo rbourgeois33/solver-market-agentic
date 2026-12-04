@@ -71,6 +71,8 @@ sma campaign $SMA_WORK/campaigns/poisson64 --system $SMA_WORK/data/poisson64 --b
 
 - Your own matrix: `sma prepare my_matrix.mtx --out $SMA_WORK/data/mysys` (MatrixMarket or PETSc binary,
   `--rhs FILE`; the right-hand side is all ones by default).
+- A matrix of the [public dataset](https://huggingface.co/datasets/moletteremi/solver-market-agentic-database)
+  (systems from applications): `sma dataset get NAME` (into `$SMA_WORK/data/NAME`).
 - `sma campaign` runs the agent, starts a GPU job when it submits its first configuration, and stops
   everything at the end. Main options: `--tol` (default 1e-8, true relative residual), `--solves-per-setup`,
   `--libs`; all of them: `sma campaign --help`.
@@ -85,6 +87,6 @@ sma campaign $SMA_WORK/campaigns/poisson64 --system $SMA_WORK/data/poisson64 --b
 |---|---|
 | [docs/usage.md](docs/usage.md) | campaign options, following and stopping, result files, running configurations by hand, limitations, troubleshooting |
 | [docs/decks.md](docs/decks.md) | configuration files ("decks"): format, block preconditioners, GPU-only rules |
-| [docs/dataset.md](docs/dataset.md) | the public dataset of matrices and results ([Hugging Face](https://huggingface.co/datasets/moletteremi/solver-market-agentic-database)) |
+| [docs/dataset.md](docs/dataset.md) | the public dataset of matrices from applications, with their own solver as decks ([Hugging Face](https://huggingface.co/datasets/moletteremi/solver-market-agentic-database)) |
 | [docs/design.md](docs/design.md) | how it works, how a configuration is measured, what the agent may do, code layout |
 | [docs/machines.md](docs/machines.md) | adding another machine |

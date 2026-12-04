@@ -1,4 +1,4 @@
-"""Campaign creation and resume (sma campaign), agent permissions, Slurm state, and the dataset helpers."""
+"""Campaign creation and resume (sma campaign), agent permissions, Slurm state."""
 import argparse
 import json
 
@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
-from sma import dataset as D
 from sma.campaign_state import Campaign, add_campaign_args
 from sma.csr_io import write_csr, write_vec
 
@@ -44,28 +43,6 @@ def test_init_needs_analysis(tmp_path, system):
     (system / "analysis.json").unlink()
     with pytest.raises(SystemExit, match="analysis.json"):
         Campaign.init(tmp_path / "c", args("--system", str(system)))
-
-
-@pytest.mark.parametrize("path", ["/lustre/fswork/projects/x/y/A.csr", "/tmp/abc/run.log", "/p/project/u/z.txt",
-                                  "/global/cfs/cdirs/m1/A.csr", "/mnt/data/run.log"])
-def test_scrub_removes_any_local_path(path):
-    import re
-    s = D.scrub(f"error in {path}, see it")
-    assert s == f"error in {path.rsplit('/', 1)[1]}, see it" and not re.search(D.LOCAL_PATH, s)
-
-
-def test_scrub_keeps_urls_and_relative_paths():
-    text = "see https://petsc.org/release/manualpages/PC/ and src/ksp/pc/impls/gamg/agg.c, rows/nnz, (a + b) / k"
-    assert D.scrub(text) == text
-
-
-def test_rhs_published_as_matrix_market(tmp_path):
-    D._write_vec_mtx_gz(np.array([1.0, 2.5]), tmp_path / "b.mtx.gz")
-    import gzip
-    import scipy.io
-    with gzip.open(tmp_path / "b.mtx.gz") as f:
-        b = scipy.io.mmread(f)
-    assert np.allclose(np.asarray(b).ravel(), [1.0, 2.5])
 
 
 @pytest.mark.parametrize("new", [100, 60])
@@ -117,15 +94,6 @@ def test_nvidia_smi_header():
     h = "| NVIDIA-SMI 570.86.15     Driver Version: 570.86.15     CUDA Version: 12.8     |"
     assert parse_nvidia_smi(h) == "570.86.15"
     assert parse_nvidia_smi("") is None
-
-
-def test_dataset_best_ignores_shared_node_runs(tmp_path):
-    rows = [{"matrix": "m", "gpu": "g", "k": 0, "tol": 1e-8, "valid": True, "cost_s": c, "node": n, "deck": d,
-             "run_id": d, "lib": "hypre", "solver": "pcg", "t_setup_median": 0, "t_solve_median": c}
-            for c, n, d in ((0.01, "shared", "fast-but-shared"), (0.02, "exclusive", "x"), (0.03, None, "old"))]
-    D._write_jsonl(tmp_path / "runs.jsonl", rows)
-    (tmp_path / "matrices.jsonl").write_text("")
-    assert [b["run_id"] for b in D.build(str(tmp_path))] == ["x"]
 
 
 def test_single_command(capsys):

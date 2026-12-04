@@ -24,10 +24,10 @@ export SPACK_DISABLE_LOCAL_CONFIG=1
 # The arch/h100 python/3.11.5 module lacks os.O_PATH, which spack 1.2 needs: use the system python.
 export SPACK_PYTHON=/usr/bin/python3
 [ -f $SMA_WORK/spack/share/spack/setup-env.sh ] && . $SMA_WORK/spack/share/spack/setup-env.sh
-# Hugging Face CLI (`hf`, for sma dataset): from this module, run in a separate shell.
+# Hugging Face CLI (`hf`, for sma dataset get): from this module, run in a separate shell.
 export SMA_HF_SETUP="module purge; module load pytorch-gpu/py3/2.8.0"
-# Upload cache of hf (xet chunks, hundreds of MB): not under the 3 GB HOME (a full HOME fails uploads with
-# "MerkleDB Shard error: File I/O error"). The token stays in HF_HOME (~/.cache/huggingface).
+# Transfer cache of hf (xet chunks, hundreds of MB): not under the 3 GB HOME (a full HOME fails transfers with
+# "MerkleDB Shard error: File I/O error").
 export HF_XET_CACHE=$SMA_WORK/hf-xet-cache
 # Test-only Python packages (pytest), installed with: pip install --target $SMA_WORK/pylib pytest
 export PYTHONPATH=$SMA_WORK/pylib${PYTHONPATH:+:$PYTHONPATH}
