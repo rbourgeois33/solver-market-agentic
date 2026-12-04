@@ -27,7 +27,7 @@ def result(rid):
 @pytest.fixture
 def camp(tmp_path, system, monkeypatch):  # noqa: F811
     monkeypatch.setenv("SMA_WORK", str(tmp_path / "work"))
-    campaign_mod.main([str(tmp_path / "c"), "--system", str(system), "--libs", "hypre", "--no-agent"])
+    campaign_mod.main([str(tmp_path / "c"), "--system", str(system), "--lib", "hypre", "--no-agent"])
     return Campaign(tmp_path / "c")
 
 

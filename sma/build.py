@@ -30,6 +30,8 @@ STACK = "kokkos kokkos-kernels umpire camp hypre petsc trilinos"
 # Recorded with every run (stack.json): what the measured libraries were built from, plus the GPU toolkit
 # (spack package cuda or hip, by SMA_GPU_BACKEND).
 RECORDED = ("hypre", "petsc", "trilinos", "kokkos", "kokkos-kernels")
+# The spack package of each deck library (a run records this package and what it links among the recorded ones).
+PACKAGE = {"hypre": "hypre", "petsc": "petsc", "muelu": "trilinos"}
 
 
 def stack_file() -> Path:
@@ -37,13 +39,18 @@ def stack_file() -> Path:
 
 
 def write_stack() -> int:
-    """$SMA_WORK/env/stack.json: version and spack hash of the libraries and GPU toolkit the drivers link."""
+    """$SMA_WORK/env/stack.json: version, spack hash and recorded dependencies (`deps`) of the libraries and GPU
+    toolkit the drivers link."""
     out = subprocess.run(["bash", "-c", f"spack -e {sma_work() / 'env'} find --json {' '.join(RECORDED)} {gpu_backend()}"],
                          cwd=REPO_DIR, capture_output=True, text=True)
     if out.returncode:
         print(out.stderr[-2000:], flush=True)
         return out.returncode
-    specs = {s["name"]: {"version": s["version"], "spack_hash": s["hash"][:7]} for s in json.loads(out.stdout)}
+    found = json.loads(out.stdout)
+    names = {s["name"] for s in found}
+    specs = {s["name"]: {"version": s["version"], "spack_hash": s["hash"][:7],
+                         "deps": sorted(d["name"] for d in s.get("dependencies", []) if d["name"] in names)}
+             for s in found}
     stack_file().write_text(json.dumps(specs, indent=2) + "\n")
     print(f"stack: {stack_file()}: " + ", ".join(f"{k} {v['version']}/{v['spack_hash']}" for k, v in specs.items()))
     return 0
@@ -55,6 +62,22 @@ def read_stack() -> dict | None:
         return json.loads(stack_file().read_text())
     except (OSError, ValueError):
         return None
+
+
+def lib_stack(stack: dict | None, lib: str) -> dict | None:
+    """The part of the stack a deck library runs on: its package and, transitively, the recorded packages it
+    links (petsc: petsc, hypre, kokkos, kokkos-kernels, cuda). A stack.json without `deps` (older build):
+    the whole stack."""
+    pkg = PACKAGE.get(lib)
+    if not stack or pkg not in stack or any("deps" not in v for v in stack.values()):
+        return stack
+    keep, todo = set(), [pkg]
+    while todo:
+        n = todo.pop()
+        if n not in keep and n in stack:
+            keep.add(n)
+            todo += stack[n]["deps"]
+    return {k: {"version": v["version"], "spack_hash": v["spack_hash"]} for k, v in stack.items() if k in keep}
 
 
 def _log(entry: str) -> None:

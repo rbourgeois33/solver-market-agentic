@@ -28,28 +28,54 @@ def system(tmp_path):
 
 
 def test_init_defaults(tmp_path, system):
-    c = Campaign.init(tmp_path / "c", args("--system", str(system)))
-    assert c.params["libs"] == ["hypre", "muelu", "petsc"] and c.params["setup_repeats"] == 1
+    c = Campaign.init(tmp_path / "c", args("--system", str(system), "--lib", "petsc"))
+    assert c.params["lib"] == "petsc" and c.libs() == ["petsc"] and c.params["setup_repeats"] == 1
 
 
-@pytest.mark.parametrize("opt", [["--krylov", "minres"], ["--amg", "notay"], ["--libs", "amgx"]])
+def test_init_needs_one_lib(tmp_path, system):
+    with pytest.raises(SystemExit, match="needs --lib"):
+        Campaign.init(tmp_path / "c", args("--system", str(system)))
+
+
+def test_old_single_lib_campaign_resumes(tmp_path, system):
+    c = Campaign.init(tmp_path / "c", args("--system", str(system), "--lib", "muelu"))
+    p = json.loads((c.dir / "campaign.json").read_text())
+    p["libs"] = [p.pop("lib")]
+    (c.dir / "campaign.json").write_text(json.dumps(p))
+    assert Campaign(c.dir).libs() == ["muelu"]
+
+
+def test_lib_stack():
+    from sma.build import lib_stack
+    v = lambda *deps: {"version": "1", "spack_hash": "h", "deps": list(deps)}
+    stack = {"cuda": v(), "kokkos": v("cuda"), "kokkos-kernels": v("cuda", "kokkos"), "hypre": v("cuda"),
+             "petsc": v("cuda", "hypre", "kokkos", "kokkos-kernels"), "trilinos": v("cuda", "kokkos", "kokkos-kernels")}
+    assert sorted(lib_stack(stack, "petsc")) == ["cuda", "hypre", "kokkos", "kokkos-kernels", "petsc"]
+    assert sorted(lib_stack(stack, "muelu")) == ["cuda", "kokkos", "kokkos-kernels", "trilinos"]
+    assert lib_stack(stack, "hypre") == {"cuda": {"version": "1", "spack_hash": "h"},
+                                         "hypre": {"version": "1", "spack_hash": "h"}}
+    old = {k: {"version": "1", "spack_hash": "h"} for k in stack}  # stack.json before deps were recorded
+    assert lib_stack(old, "hypre") == old
+
+
+@pytest.mark.parametrize("opt", [["--krylov", "minres"], ["--amg", "notay"], ["--lib", "amgx"]])
 def test_init_refuses_unknown_families(tmp_path, system, opt):
     with pytest.raises(SystemExit, match="unknown"):
-        Campaign.init(tmp_path / "c", args("--system", str(system), *opt))
+        Campaign.init(tmp_path / "c", args("--system", str(system), "--lib", "hypre", *opt))
     assert not (tmp_path / "c").exists()
 
 
 def test_init_needs_analysis(tmp_path, system):
     (system / "analysis.json").unlink()
     with pytest.raises(SystemExit, match="analysis.json"):
-        Campaign.init(tmp_path / "c", args("--system", str(system)))
+        Campaign.init(tmp_path / "c", args("--system", str(system), "--lib", "hypre"))
 
 
 @pytest.mark.parametrize("new", [100, 60])
 def test_resume_changes_budget_even_to_the_default(tmp_path, system, new):
     from sma.campaign import main
     c = tmp_path / "c"
-    main([str(c), "--system", str(system), "--budget", "40", "--no-agent"])
+    main([str(c), "--system", str(system), "--lib", "hypre", "--budget", "40", "--no-agent"])
     main([str(c), "--budget", str(new), "--no-agent"])
     assert Campaign(c).params["budget"] == new
 
@@ -57,7 +83,7 @@ def test_resume_changes_budget_even_to_the_default(tmp_path, system, new):
 def test_resume_reports_fixed_options(tmp_path, system, capsys):
     from sma.campaign import main
     c = tmp_path / "c"
-    main([str(c), "--system", str(system), "--no-agent"])
+    main([str(c), "--system", str(system), "--lib", "hypre", "--no-agent"])
     main([str(c), "--tol", "1e-8", "--no-agent"])  # even the default value: campaign.json decides
     assert "--tol ignored" in capsys.readouterr().out and Campaign(c).params["budget"] == 100
 
@@ -136,3 +162,13 @@ def test_check_claude(monkeypatch):
     monkeypatch.setattr(campaign.shutil, "which", lambda c: None)
     with pytest.raises(SystemExit, match="not found"):
         campaign.check_claude()
+
+
+def test_agent_cmd_effort(tmp_path):
+    from sma.campaign import agent_cmd
+    pf = tmp_path / "p.md"
+    pf.write_text("go")
+    cmd = agent_cmd("claude", "claude-opus-5-5", pf, tmp_path / "s.json", tmp_path, effort="medium")
+    assert cmd[-4:] == ["--model", "claude-opus-5-5", "--effort", "medium"]
+    assert "--effort" not in agent_cmd("claude", None, pf, tmp_path / "s.json", tmp_path)
+    assert agent_cmd("cmd:x {effort}", None, pf, tmp_path, tmp_path, effort="low")[-1] == "x low"

@@ -1,8 +1,8 @@
 # Task
 
 Find the fastest valid **GPU** configuration (Krylov method + AMG preconditioner) for one linear system
-on this machine, within a budget of **$budget configurations**. You choose the library, the method and
-every parameter. Reason explicitly: each configuration tests a hypothesis, and you record why.
+with the library **$lib** on this machine, within a budget of **$budget configurations**. You choose the
+method and every parameter. Reason explicitly: each configuration tests a hypothesis, and you record why.
 
 ## The campaign
 - Campaign directory (your working directory): `$campaign`
@@ -16,7 +16,7 @@ every parameter. Reason explicitly: each configuration tests a hypothesis, and y
 $rhs_note- Validity: true relative residual ||b - A x|| / ||b|| <= $tol, recomputed by the tools on the host
   for every timed solve; peak GPU memory <= $mem_limit.
 - Objective (minimise): $objective
-- Allowed: libraries $libs; Krylov families $krylov; AMG families $amg.
+- Allowed: library $lib; Krylov families $krylov; AMG families $amg.
 - Measurement (fixed, done by the tools): $warmup untimed warm-up(s), $setup_repeats timed setup(s), $solve_repeats timed
   solves on the last setup; min / median / max are reported, the median is used. Configurations whose
   ranges overlap are a tie: do not draw conclusions from differences inside the noise.

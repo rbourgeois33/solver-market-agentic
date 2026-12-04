@@ -1,7 +1,7 @@
 """sma campaign: run an agent on a tuning campaign until it is done.
 
-    sma campaign DIR --system SYSDIR [--budget N --tol T --solves-per-setup K ...]
-                     [--agent claude|cmd:TEMPLATE] [--model M] [--mode slurm|local] [--no-exclusive]
+    sma campaign DIR --system SYSDIR --lib LIB [--budget N --tol T --solves-per-setup K ...]
+                     [--agent claude|cmd:TEMPLATE] [--model M] [--effort E] [--mode slurm|local] [--no-exclusive]
 
 1. Creates the campaign, or resumes it if DIR/campaign.json exists: the campaign parameters are then
    those of campaign.json, except --budget, which may be changed (e.g. raised to continue).
@@ -20,7 +20,7 @@
 5. Final outputs: report.png / report.md, best.yaml, index.md (links to everything).
 
 Agents: "claude" (Claude Code CLI, `claude -p`), or "cmd:TEMPLATE" for any other CLI agent, with
-{prompt_file}, {workdir}, {model} substituted (run through bash, in DIR).
+{prompt_file}, {workdir}, {model}, {effort} substituted (run through bash, in DIR).
 """
 from __future__ import annotations
 
@@ -119,7 +119,7 @@ def prompt(c: Campaign, mode: str, session: int) -> str:
     return t.substitute(
         budget=p["budget"], campaign=c.dir, system=p["system"], nrows=sysmeta.get("nrows"), nnz=sysmeta.get("nnz"),
         tol=f"{p['tol']:g}", mem_limit=f"{lim / 2**30:.1f} GiB" if lim else "the GPU capacity",
-        objective=objective, libs=", ".join(p["libs"]), krylov=", ".join(p["krylov"]), amg=", ".join(p["amg"]),
+        objective=objective, lib=", ".join(c.libs()), krylov=", ".join(p["krylov"]), amg=", ".join(p["amg"]),
         setup_repeats=p["setup_repeats"], solve_repeats=p["solve_repeats"], warmup=p.get("warmup", 1), extra_tools=extra,
         repo=REPO_DIR, share=sma_work() / "share" / "sma", session_note=note,
         rhs_note=string.Template(rhs_note).safe_substitute(repo=REPO_DIR),
@@ -130,17 +130,17 @@ def prompt(c: Campaign, mode: str, session: int) -> str:
 
 # ------------------------------------------------------------------ agents
 def agent_cmd(agent: str, model: str | None, prompt_file: Path, settings_file: Path, cdir: Path,
-              extra_dirs: list[Path] = ()) -> list[str]:
+              extra_dirs: list[Path] = (), effort: str | None = None) -> list[str]:
     if agent == "claude":
         cmd = ["claude", "-p", prompt_file.read_text(), "--permission-mode", "dontAsk",
                "--settings", str(settings_file), "--setting-sources", "", "--strict-mcp-config",
                *[x for d in extra_dirs for x in ("--add-dir", str(d))],
                "--tools", "Bash,Read,Write,Edit,Glob,Grep,WebFetch",
                "--output-format", "stream-json", "--verbose"]
-        return cmd + (["--model", model] if model else [])
+        return cmd + (["--model", model] if model else []) + (["--effort", effort] if effort else [])
     if agent.startswith("cmd:"):
         tpl = agent[4:].format(prompt_file=shlex.quote(str(prompt_file)), workdir=shlex.quote(str(cdir)),
-                               model=shlex.quote(model or ""))
+                               model=shlex.quote(model or ""), effort=shlex.quote(effort or ""))
         return ["bash", "-c", tpl]
     raise SystemExit(f"unknown agent {agent!r} (claude | cmd:TEMPLATE)")
 
@@ -323,6 +323,8 @@ def main(argv=None) -> int:
     add_campaign_args(ap)
     ap.add_argument("--agent", default="claude", help="claude (Claude Code CLI) | cmd:TEMPLATE")
     ap.add_argument("--model", default=None, help="model passed to the agent (default: the agent's default)")
+    ap.add_argument("--effort", default=None, choices=["low", "medium", "high", "xhigh", "max"],
+                    help="reasoning effort passed to the agent (default: the agent's default)")
     ap.add_argument("--mode", choices=["slurm", "local"], default="slurm",
                     help="slurm: the GPU worker is a Slurm job; local: a process on this machine")
     ap.add_argument("--no-exclusive", action="store_true",
@@ -401,7 +403,7 @@ def main(argv=None) -> int:
         before = c.used()
         s = {"n": n, "start": time.time()}
         with open(tdir / f"session-{n:02d}.jsonl", "w") as out, open(tdir / f"session-{n:02d}.err", "w") as err:
-            p = subprocess.Popen(agent_cmd(a.agent, a.model, pfile, sfile, cdir, add_dirs(cdir, system)), cwd=cdir,
+            p = subprocess.Popen(agent_cmd(a.agent, a.model, pfile, sfile, cdir, add_dirs(cdir, system), a.effort), cwd=cdir,
                                  env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL, start_new_session=True)
             if a.agent == "claude":  # the status reads Claude Code's transcript
                 status.start_session(n, tdir / f"session-{n:02d}.jsonl")
@@ -465,7 +467,7 @@ def main(argv=None) -> int:
     (cdir / "queue" / "ORCHESTRATED").touch()
     keeper.start()
     status.start()
-    log(f"campaign {cdir}: agent {a.agent} model {a.model} mode {a.mode} budget {c.params['budget']}, "
+    log(f"campaign {cdir}: agent {a.agent} model {a.model} effort {a.effort} mode {a.mode} budget {c.params['budget']}, "
         f"used {c.used()}")
     if a.agent != "claude":
         log("WARNING: the agent's permissions (.claude/settings.json: read-only record, allowed commands) are "

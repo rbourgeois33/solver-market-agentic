@@ -32,10 +32,12 @@ Main options (all of them, with their defaults: `sma campaign --help`):
 | `--budget N` | 100 | maximum number of configurations; the agent may stop earlier |
 | `--tol T` | 1e-8 | target **true** relative residual ‖b − Ax‖/‖b‖ |
 | `--solves-per-setup K` | 0 | cost = (t_setup + K t_solve) / K; 0 means solve time only |
-| `--libs`, `--krylov`, `--amg` | all | restrict the libraries (hypre, muelu, petsc), Krylov families (cg, gmres, bicgstab), AMG families (classical, aggregation) |
+| `--lib LIB` | required | the campaign's one library: hypre, muelu or petsc (one campaign per library to compare them); petsc may use hypre through PCHYPRE |
+| `--krylov`, `--amg` | all | restrict the Krylov families (cg, gmres, bicgstab), AMG families (classical, aggregation) |
 | `--mem-limit-gb G` | GPU capacity | peak GPU memory a valid configuration may use |
 | `--note "..."` | | a message added to the agent's instructions, e.g. a target to beat |
 | `--model M` | Claude Code's default | e.g. `claude-opus-5-5` |
+| `--effort E` | Claude Code's default | reasoning effort: low, medium, high, xhigh, max |
 | `--mode local` | slurm | run the worker on this machine (a GPU workstation) |
 | `--no-exclusive` | exclusive node | share the GPU node: cheaper, noisier timings |
 
@@ -84,7 +86,7 @@ less $C/reasoning.md                 # the agent's hypotheses and conclusions
 | `reasoning.md` | the agent's analysis, plan, hypotheses, results and final summary |
 | `suggestions.md` | changes the agent would make to the build (versions, options, patches) |
 | `runs/<id>/` | one configuration: `deck.yaml`, the library's native input files, `result.json`, `lib.log` |
-| `journal.jsonl` | the raw record: configuration, hypothesis, full result, node and library versions per run |
+| `journal.jsonl` | the raw record: configuration, hypothesis, full result, node, and per run the versions of the library and of what it links (e.g. petsc: hypre, Kokkos, CUDA) |
 | `transcripts/` | the agent's sessions |
 
 ## Running configurations by hand
@@ -93,7 +95,7 @@ The agent uses the same commands; you can too.
 
 ```bash
 C=$SMA_WORK/campaigns/byhand
-sma campaign $C --system $SMA_WORK/data/poisson64 --budget 20 --no-agent    # create it, no agent
+sma campaign $C --system $SMA_WORK/data/poisson64 --lib muelu --budget 20 --no-agent    # create it, no agent
 export SMA_CAMPAIGN=$C                         # or --campaign $C on every command
 sma worker start                               # a GPU job on an exclusive node
 sma run decks/examples/muelu/cg_sa_cheby.yaml --why "baseline: SA + Chebyshev"
@@ -148,7 +150,7 @@ Details: [dataset.md](dataset.md).
 ## Another agent CLI
 
 The built-in agent is Claude Code (`--agent claude`, the default). Any other CLI agent (Codex, ...) runs with
-`--agent cmd:'TEMPLATE'`, where `{prompt_file}`, `{workdir}` and `{model}` are replaced (run through bash, in
+`--agent cmd:'TEMPLATE'`, where `{prompt_file}`, `{workdir}`, `{model}` and `{effort}` are replaced (run through bash, in
 the campaign directory), e.g. `--agent cmd:'mycli --prompt-file {prompt_file}'`. Before that:
 
 - **log that CLI in yourself** (sma checks the login of Claude Code only): a CLI that is not logged in fails

@@ -15,7 +15,7 @@ logging its reasoning. Matrices can come from a public dataset (Hugging Face), m
   them); everything machine-specific is in `machines/<name>/`; nothing user-specific in the repository.
 
 ## Campaign parameters
-Budget, tolerance, solves per setup, memory limit, allowed libraries / Krylov / AMG families: options of
+Budget, tolerance, solves per setup, memory limit, the library / Krylov / AMG families: options of
 `sma campaign` (defaults: `sma campaign --help`, docs/usage.md).
 
 ## Decisions

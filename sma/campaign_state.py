@@ -21,7 +21,7 @@ from pathlib import Path
 from . import deck as deckmod
 
 
-DEFAULTS = {"budget": 100, "tol": 1e-8, "solves_per_setup": 0, "libs": ",".join(deckmod.LIBS),
+DEFAULTS = {"budget": 100, "tol": 1e-8, "solves_per_setup": 0, "lib": None,
             "krylov": ",".join(deckmod.KRYLOV_FAMILIES), "amg": ",".join(deckmod.AMG_FAMILIES),
             "mem_limit_gb": None, "setup_repeats": None, "solve_repeats": 10, "warmup": 1}
 
@@ -36,7 +36,8 @@ def add_campaign_args(p) -> None:
     p.add_argument("--tol", type=float, help=f"target TRUE relative residual (default: {D['tol']:g})")
     p.add_argument("--solves-per-setup", type=int,
                    help=f"k: cost = (t_setup + k t_solve) / k; 0 = solve time only (default: {D['solves_per_setup']})")
-    p.add_argument("--libs", help=f"allowed libraries (default: {D['libs']})")
+    p.add_argument("--lib", help=f"the one library of this campaign ({', '.join(deckmod.LIBS)}); "
+                                 "required for a new campaign")
     p.add_argument("--krylov", help=f"allowed Krylov families; cg = methods for symmetric matrices (default: {D['krylov']})")
     p.add_argument("--amg", help=f"allowed AMG families; classical = C/F splitting (default: {D['amg']})")
     p.add_argument("--mem-limit-gb", type=float, help="GPU memory limit (default: the GPU capacity)")
@@ -57,6 +58,12 @@ class Campaign:
     def __init__(self, path: str | Path):
         self.dir = Path(path).resolve()
         self.params = json.loads((self.dir / "campaign.json").read_text())
+        if "lib" not in self.params and len(self.params.get("libs", [])) == 1:  # campaigns before --lib
+            self.params["lib"] = self.params["libs"][0]
+
+    def libs(self) -> list[str]:
+        """Libraries a deck may use: the campaign's one library (old multi-library campaigns: their list)."""
+        return [self.params["lib"]] if self.params.get("lib") else self.params["libs"]
 
     # ------------------------------------------------------------ creation
     @staticmethod
@@ -73,8 +80,10 @@ class Campaign:
         if not (sysdir / "analysis.json").exists():
             raise SystemExit(f"{sysdir}/analysis.json missing (sma prepare analyses the matrix)")
         v = {k: getattr(a, k, None) if getattr(a, k, None) is not None else DEFAULTS[k] for k in DEFAULTS}
-        libs, krylov, amg = v["libs"].split(","), v["krylov"].split(","), v["amg"].split(",")
-        for name, got, ok in (("--libs", libs, deckmod.LIBS), ("--krylov", krylov, deckmod.KRYLOV_FAMILIES),
+        if not v["lib"]:
+            raise SystemExit(f"a new campaign needs --lib (one of {', '.join(deckmod.LIBS)})")
+        lib, krylov, amg = v["lib"], v["krylov"].split(","), v["amg"].split(",")
+        for name, got, ok in (("--lib", [lib], deckmod.LIBS), ("--krylov", krylov, deckmod.KRYLOV_FAMILIES),
                               ("--amg", amg, deckmod.AMG_FAMILIES)):
             if set(got) - set(ok):
                 raise SystemExit(f"{name}: unknown {sorted(set(got) - set(ok))} (choose from {', '.join(ok)})")
@@ -85,7 +94,7 @@ class Campaign:
         (d / "queue").mkdir(exist_ok=True)
         params = {
             "system": str(sysdir), "budget": budget, "tol": tol, "solves_per_setup": solves_per_setup,
-            "libs": libs, "krylov": krylov, "amg": amg,
+            "lib": lib, "krylov": krylov, "amg": amg,
             "mem_limit_bytes": int(mem_limit_gb * 2**30) if mem_limit_gb else None,
             # measurement: warmup x (setup + solve) untimed, then setup_repeats timed setups, then
             # solve_repeats timed solves on the last setup. Setup is only repeated when it is in the cost.
@@ -130,8 +139,9 @@ class Campaign:
     # ------------------------------------------------------------ one benchmark
     def check_deck(self, d: dict) -> None:
         p = self.params
-        if d["lib"] not in p["libs"]:
-            raise deckmod.DeckError(f"lib {d['lib']} not allowed in this campaign (allowed: {p['libs']})")
+        if d["lib"] not in self.libs():
+            raise deckmod.DeckError(f"lib {d['lib']} not allowed in this campaign (its library: "
+                                    f"{', '.join(self.libs())})")
         fam = deckmod.krylov_family(d)
         if fam is None:
             raise deckmod.DeckError(f"solver {d['solver']!r} is not in a {d['lib']} Krylov family "
@@ -242,8 +252,8 @@ class Campaign:
         except Exception:
             entry["node"] = "unknown"
         entry["sma_commit"] = _git_commit()
-        from .build import read_stack
-        entry["stack"] = read_stack()  # versions + spack hashes of the libraries and CUDA toolkit (sma build)
+        from .build import lib_stack, read_stack
+        entry["stack"] = lib_stack(read_stack(), entry["deck"]["lib"])  # versions + spack hashes of what it links
         with open(self.dir / "journal.jsonl", "a") as f:
             f.write(json.dumps(entry) + "\n")
         pfile.unlink(missing_ok=True)

@@ -66,16 +66,17 @@ the end of its log (all logs: `$SMA_WORK/logs`). Running it again only rebuilds 
 ```bash
 tmux new -s sma                     # a campaign lasts minutes to hours; then the "every new shell" lines
 sma prepare poisson3d:64 --out $SMA_WORK/data/poisson64            # a test system (262k unknowns)
-sma campaign $SMA_WORK/campaigns/poisson64 --system $SMA_WORK/data/poisson64 --budget 10
+sma campaign $SMA_WORK/campaigns/poisson64 --system $SMA_WORK/data/poisson64 --lib hypre --budget 10
 ```
 
 - Your own matrix: `sma prepare my_matrix.mtx --out $SMA_WORK/data/mysys` (MatrixMarket or PETSc binary,
   `--rhs FILE`; the right-hand side is all ones by default).
 - A matrix of the [public dataset](https://huggingface.co/datasets/moletteremi/solver-market-agentic-database)
   (systems from applications): `sma dataset get NAME` (into `$SMA_WORK/data/NAME`).
-- `sma campaign` runs the agent, starts a GPU job when it submits its first configuration, and stops
-  everything at the end. Main options: `--tol` (default 1e-8, true relative residual), `--solves-per-setup`,
-  `--libs`; all of them: `sma campaign --help`.
+- `sma campaign` tunes one library (`--lib hypre`, `muelu` or `petsc`; one campaign per library to compare
+  them). It runs the agent, starts a GPU job when it submits its first configuration, and stops
+  everything at the end. Main options: `--tol` (default 1e-8, true relative residual), `--solves-per-setup`;
+  all of them: `sma campaign --help`.
 - **Result**: `$SMA_WORK/campaigns/poisson64/index.md` links the best configuration (`best.yaml`), the chart,
   the ranked table and the agent's notes (`reasoning.md`).
 - **Stop**: Ctrl-C (the run in progress finishes and the agent writes a summary). **Resume**: run the same

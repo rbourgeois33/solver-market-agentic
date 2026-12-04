@@ -101,4 +101,4 @@ def test_help_shows_defaults(capsys):
     with pytest.raises(SystemExit):
         main(["--help"])
     out = " ".join(capsys.readouterr().out.split())
-    assert "(default: hypre,muelu,petsc)" in out and "(default: 100)" in out and "(default: 02:00:00)" in out
+    assert "(hypre, muelu, petsc); required for a new campaign" in out and "(default: 100)" in out and "(default: 02:00:00)" in out

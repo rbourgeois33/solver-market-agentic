@@ -21,7 +21,7 @@ sma dataset get NAME                 # -> $SMA_WORK/data/NAME (A.csr, b.vec, sys
 
 The download goes to `$SMA_WORK/dataset/matrices/NAME` (`--dir DIR` for another place); the system directory
 links to it. A deck shipped with the matrix runs by hand in a campaign on that system: `sma campaign C
---system $SMA_WORK/data/NAME --no-agent`, then `sma run $SMA_WORK/dataset/matrices/NAME/DECK.yaml --why ...`
+--system $SMA_WORK/data/NAME --lib LIB --no-agent` (LIB: the deck's `lib`), then `sma run $SMA_WORK/dataset/matrices/NAME/DECK.yaml --why ...`
 (usage.md, "Running configurations by hand").
 
 The `hf` CLI (package `huggingface_hub`) must be on the PATH, or loaded by the shell commands in
