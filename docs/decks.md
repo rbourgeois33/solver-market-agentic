@@ -38,6 +38,7 @@ Everything a deck does not set keeps the library default, except these (a deck s
 | petsc | `mat_type` | `aijkokkos` | the GPU matrix type (`aijcusparse` is the other) |
 | hypre | BoomerAMG `Tol`, `MaxIter` | 0, 1 | BoomerAMG as a preconditioner: one V-cycle per application |
 | muelu | preconditioner side | left for the cg family, right otherwise | Belos CG needs left; GMRES / BiCGStab then monitor the unpreconditioned residual |
+| petsc | timed setup | ends with one `PCApply` | PCMG / GAMG set up their level smoothers at the first application; this puts that work in the setup time, not in the first timed solve |
 
 ## Krylov and AMG families
 
@@ -68,6 +69,11 @@ status of every value of a deck without running it; the statuses are listed in `
   effective values, library defaults and the tools' defaults included (MueLu's default smoother, Symmetric
   Gauss-Seidel, runs on the host). A value with no rule is allowed.
 - **The coarsest-level solve is exempt**: a host direct solve and a GPU smoother are both allowed there.
+  Exempt is not free: a host solve copies the coarse vector to the host and back at every cycle. hypre's
+  default `CycleRelaxType:3` = 9 (Gaussian elimination) runs on the host; 98 / 99 (LU) and 198 / 199
+  (inverse) run on the GPU when hypre has cuSOLVER (CUDA) or MAGMA (CUDA, HIP), else on the host (hypre 3.2.1
+  `par_gauss_elim.c`; `sma params hypre --grep CycleRelaxType`). A GPU smoother (e.g. 18 with a few
+  `CycleNumSweeps:3`) also stays on the GPU.
 - **Host setup steps** (e.g. MueLu `"aggregation: backend": host`, and MueLu's default
   `"aggregation: coloring algorithm": serial`) are allowed when the setup is not measured (k = 0) and refused
   when it is (k > 0).

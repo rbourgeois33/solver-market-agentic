@@ -190,6 +190,11 @@ struct PetscDriver {
       ck(PCSetUp(pc), "PCSetUp");
       // sub-solvers of block PCs (fieldsplit, bjacobi, asm) are set up here, else lazily in the first KSPSolve
       ck(KSPSetUpOnBlocks(ksp), "KSPSetUpOnBlocks");
+      // PCMG / GAMG set up their level smoothers (Chebyshev eigenvalue estimates, Jacobi diagonals, ...) lazily,
+      // at the first application of the preconditioner: without this, that setup work (~13 ms, up to 230 ms
+      // seen) lands in the first timed solve. One application here puts it in t_setup (x is a scratch output:
+      // every solve resets it).
+      ck(PCApply(pc, b, x), "PCApply");
       gpu::sync();
       return now() - t0;
     };
