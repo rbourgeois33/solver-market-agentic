@@ -1,0 +1,10 @@
+--- a/src/struct_mv/CMakeLists.txt	2026-12-05 22:41:45.850422893 +0100
++++ b/src/struct_mv/CMakeLists.txt	2026-12-05 22:41:45.864423087 +0100
+@@ -15,6 +15,7 @@
+     HYPRE_struct_mv_mp.h
+     HYPRE_struct_mv_mup.h
+     _hypre_struct_mv_mup.h
++    _hypre_struct_mv_mup.hpp
+     _hypre_struct_mv_mup_def.h
+     _hypre_struct_mv_mup_undef.h
+   )

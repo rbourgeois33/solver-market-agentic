@@ -10,7 +10,8 @@ spack:
   repos:
     sma: @REPO_DIR@/spack/repo/spack_repo/sma
   specs:
-  - hypre@3.2.1 @GPU@ +mpi +gpu-aware-mpi +shared ~int64 ~fortran
+  # precision=mixed: double by default; the hypre driver can run BoomerAMG in single precision (deck precond_precision)
+  - hypre@3.2.1 @GPU@ +mpi +gpu-aware-mpi +shared ~int64 ~fortran precision=mixed
   # +hypre: PCHYPRE (BoomerAMG inside PETSc, e.g. per fieldsplit block), same hypre as the hypre driver
   - petsc@3.26.1 @GPU@ +kokkos +mpi +shared ~fortran ~examples +hypre ~hdf5
   # Trilinos 17 dropped Epetra/AztecOO/ML/Ifpack/Amesos: do not name their variants (they pin @:16).

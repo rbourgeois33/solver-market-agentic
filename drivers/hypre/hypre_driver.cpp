@@ -8,6 +8,12 @@
 // With a split (request key "split"): additive block-Jacobi preconditioner, one BoomerAMG per
 // diagonal block A_ii (built from the CSR at each setup, timed); blocks are contiguous row ranges, so
 // the block vectors are views at an offset of the Krylov vectors (no copies).
+// With request key "precond_precision single" (hypre built with precision=mixed): BoomerAMG runs in float on
+// a float copy of A, made at each setup on the GPU (timed); the Krylov method stays double and the vectors
+// are converted (on the GPU) at each preconditioner application. pcg / gmres / fgmres / bicgstab only.
+// The driver applies the float BoomerAMG with its own wrapper (FloatAmg), not HYPRE_BoomerAMGSolve_mp: in
+// hypre 3.2.1 that one copies its float right-hand side back into the Krylov residual after each application,
+// rounding the double residual to float (true relres then stalls near 1e-7).
 #include <mpi.h>
 
 #include <functional>
@@ -18,6 +24,12 @@
 #include "sma_common.hpp"
 
 using namespace sma;
+
+#ifdef HYPRE_MIXED_PRECISION
+// amg_levels_flt.cpp, compiled for hypre's float build (MP_BUILD_SINGLE): rows and nonzeros per level of a
+// single-precision BoomerAMG hierarchy (its internal structs have the float layout).
+void amg_levels_flt(HYPRE_Solver amg, std::vector<double>& rows, std::vector<double>& nnz);
+#endif
 
 namespace {
 
@@ -96,11 +108,25 @@ HYPRE_Int* int_array(const std::string& v) {
   for (size_t i = 0; i < e.size(); ++i) a[i] = to_int(e[i]);
   return a;
 }
-HYPRE_Real* real_array(const std::string& v) {
+// An array hypre takes over: in the precision of the solver being set (float for a single-precision
+// BoomerAMG, whose setters take void* in a mixed build), double otherwise.
+struct RealArray {
+  void* p;
+  operator void*() const { return p; }
+  operator HYPRE_Real*() const { return (HYPRE_Real*)p; }
+};
+RealArray real_array(const std::string& v) {
   auto e = split_list(v);
+#ifdef HYPRE_MIXED_PRECISION
+  if (hypre_GlobalPrecision() == HYPRE_REAL_SINGLE) {
+    float* a = hypre_CTAlloc(float, e.size(), HYPRE_MEMORY_HOST);
+    for (size_t i = 0; i < e.size(); ++i) a[i] = (float)to_real(e[i]);
+    return {a};
+  }
+#endif
   HYPRE_Real* a = hypre_CTAlloc(HYPRE_Real, e.size(), HYPRE_MEMORY_HOST);
   for (size_t i = 0; i < e.size(); ++i) a[i] = to_real(e[i]);
-  return a;
+  return {a};
 }
 
 #include "hypre_params.inc"
@@ -126,6 +152,16 @@ void set_param(const ParamTable& t, const char* what, HYPRE_Solver s, const std:
 void set_amg_param(HYPRE_Solver amg, const std::string& key, const std::string& value) {
   set_param(amg_table(), "BoomerAMG", amg, key, value);
 }
+
+#ifdef HYPRE_MIXED_PRECISION
+// In a mixed build the generic API (e.g. HYPRE_BoomerAMGSetStrongThreshold) dispatches on hypre's global
+// precision: set it to the precision of the solver being configured, restore it after.
+struct PrecisionScope {
+  HYPRE_Precision old;
+  explicit PrecisionScope(HYPRE_Precision p) { HYPRE_GetGlobalPrecision(&old); HYPRE_SetGlobalPrecision(p); }
+  ~PrecisionScope() { HYPRE_SetGlobalPrecision(old); }
+};
+#endif
 
 // ---------------------------------------------------------------- Krylov wrappers
 // Every ParCSR Krylov solver hypre provides: deck `solver:` = pcg | gmres | fgmres | lgmres |
@@ -159,6 +195,15 @@ struct Krylov {
 #define X(n, H) if (name == #n) HYPRE_ParCSR##H##SetPrecond(s, solve, setup, p);
     SMA_KRYLOV(X)
 #undef X
+  }
+  // The preconditioner's own matrix (the float copy of A for a single-precision BoomerAMG). hypre has it
+  // for these four solvers only (deck validation refuses the others).
+  void set_precond_matrix(HYPRE_ParCSRMatrix M) {
+    if (name == "pcg") HYPRE_PCGSetPrecondMatrix(s, (HYPRE_Matrix)M);
+    else if (name == "gmres") HYPRE_GMRESSetPrecondMatrix(s, (HYPRE_Matrix)M);
+    else if (name == "fgmres") HYPRE_FlexGMRESSetPrecondMatrix(s, (HYPRE_Matrix)M);
+    else if (name == "bicgstab") HYPRE_BiCGSTABSetPrecondMatrix(s, (HYPRE_Matrix)M);
+    else throw std::runtime_error("hypre " + name + " has no preconditioner matrix (precond_precision single)");
   }
   void setup(HYPRE_ParCSRMatrix A, HYPRE_ParVector b, HYPRE_ParVector x) {
 #define X(n, H) if (name == #n) check(HYPRE_ParCSR##H##Setup(s, A, b, x), #H "Setup");
@@ -297,6 +342,81 @@ struct HypreDriver {
   HYPRE_ParCSRMatrix A = nullptr;
   HYPRE_ParVector b = nullptr, x = nullptr;
   HYPRE_Int n = 0;
+#ifdef HYPRE_MIXED_PRECISION
+  // precond_precision single: row ids and entries per row of A's (device) CSR, kept from load, and the float
+  // copy of A made at each setup.
+  HYPRE_Int *d_rows_f = nullptr, *d_ncols_f = nullptr;
+  HYPRE_IJMatrix ijAf = nullptr;
+  HYPRE_ParCSRMatrix Af = nullptr;
+  static constexpr HYPRE_Precision SINGLE = HYPRE_REAL_SINGLE;
+
+  ~HypreDriver() {
+    if (d_rows_f) gpu::release(d_rows_f);
+    if (d_ncols_f) gpu::release(d_ncols_f);
+  }
+
+  // A's values converted to float on the GPU, then a float IJ matrix with A's pattern (device arrays only).
+  void make_float_A() {
+    auto* pA = (hypre_ParCSRMatrix*)A;
+    hypre_CSRMatrix* diag = hypre_ParCSRMatrixDiag(pA);
+    if (hypre_CSRMatrixNumCols(hypre_ParCSRMatrixOffd(pA)) != 0)
+      throw std::runtime_error("precond_precision single: A has an off-processor part (1 rank expected)");
+    static_assert(sizeof(HYPRE_BigInt) == sizeof(HYPRE_Int), "column ids passed as HYPRE_BigInt");
+    HYPRE_Int nnz = hypre_CSRMatrixNumNonzeros(diag);
+    float* fv;
+    gpu::alloc(&fv, (size_t)nnz * sizeof(float));
+    check(hypre_RealArrayCopy_mp(HYPRE_REAL_DOUBLE, hypre_CSRMatrixData(diag), HYPRE_MEMORY_DEVICE, SINGLE, fv,
+                                 HYPRE_MEMORY_DEVICE, nnz), "RealArrayCopy_mp");
+    check(HYPRE_IJMatrixCreate_pre(SINGLE, MPI_COMM_WORLD, 0, n - 1, 0, n - 1, &ijAf), "IJMatrixCreate (float)");
+    HYPRE_IJMatrixSetObjectType_pre(SINGLE, ijAf, HYPRE_PARCSR);
+    HYPRE_IJMatrixInitialize_v2_pre(SINGLE, ijAf, HYPRE_MEMORY_DEVICE);
+    check(HYPRE_IJMatrixSetValues2_pre(SINGLE, ijAf, n, d_ncols_f, d_rows_f, hypre_CSRMatrixI(diag),
+                                       (const HYPRE_BigInt*)hypre_CSRMatrixJ(diag), fv), "IJMatrixSetValues2 (float)");
+    check(HYPRE_IJMatrixAssemble_pre(SINGLE, ijAf), "IJMatrixAssemble (float)");
+    HYPRE_IJMatrixGetObject_pre(SINGLE, ijAf, (void**)&Af);
+    gpu::sync();
+    gpu::release(fv);
+  }
+  // The float BoomerAMG as a preconditioner of the double Krylov method: b (the residual) -> float, one
+  // BoomerAMG application, correction -> double. b is never written (HYPRE_BoomerAMGSolve_mp writes it back,
+  // rounded). The two float vectors are made once per setup.
+  struct FloatAmg {
+    HYPRE_Solver amg = nullptr;
+    HYPRE_ParVector bf = nullptr, xf = nullptr;
+    static HYPRE_Int setup(HYPRE_Solver p, HYPRE_ParCSRMatrix Mf, HYPRE_ParVector b, HYPRE_ParVector x) {
+      auto* f = (FloatAmg*)p;
+      auto* pM = (hypre_ParCSRMatrix*)Mf;
+      for (HYPRE_ParVector* v : {&f->bf, &f->xf}) {
+        HYPRE_ParVectorCreate_pre(SINGLE, hypre_ParCSRMatrixComm(pM), hypre_ParCSRMatrixGlobalNumRows(pM),
+                                  hypre_ParCSRMatrixRowStarts(pM), v);
+        HYPRE_ParVectorInitialize_pre(SINGLE, *v);
+      }
+      HYPRE_ParVectorCopy_mp(b, f->bf);
+      HYPRE_ParVectorCopy_mp(x, f->xf);
+      return HYPRE_BoomerAMGSetup_pre(SINGLE, f->amg, Mf, f->bf, f->xf);
+    }
+    static HYPRE_Int solve(HYPRE_Solver p, HYPRE_ParCSRMatrix Mf, HYPRE_ParVector b, HYPRE_ParVector x) {
+      auto* f = (FloatAmg*)p;
+      HYPRE_ParVectorCopy_mp(b, f->bf);
+      HYPRE_ParVectorCopy_mp(x, f->xf);  // the Krylov methods pass x = 0
+      HYPRE_Int ierr = HYPRE_BoomerAMGSolve_pre(SINGLE, f->amg, Mf, f->bf, f->xf);
+      HYPRE_ParVectorCopy_mp(f->xf, x);
+      return ierr;
+    }
+    void destroy() {
+      if (amg) HYPRE_BoomerAMGDestroy_pre(SINGLE, amg);
+      if (bf) HYPRE_ParVectorDestroy_pre(SINGLE, bf);
+      if (xf) HYPRE_ParVectorDestroy_pre(SINGLE, xf);
+      amg = nullptr; bf = xf = nullptr;
+    }
+  };
+
+  void destroy_float_A() {
+    if (ijAf) HYPRE_IJMatrixDestroy_pre(SINGLE, ijAf);
+    ijAf = nullptr;
+    Af = nullptr;
+  }
+#endif
 
   void load(const Csr& h, const std::vector<double>& hb) {
     if (h.nrows > INT32_MAX || h.nnz > INT32_MAX) throw std::runtime_error("hypre built without int64");
@@ -334,7 +454,20 @@ struct HypreDriver {
     HYPRE_IJVectorAssemble(ijx);
     HYPRE_IJVectorGetObject(ijx, (void**)&x);
     gpu::sync();
-    gpu::release(d_rows); gpu::release(d_b); gpu::release(d_zero);
+#ifdef HYPRE_MIXED_PRECISION
+    {  // entries per row of A as assembled (its CSR row pointer), for the float copy
+      std::vector<HYPRE_Int> I(n + 1), nc(n);
+      gpu::to_host(I.data(), hypre_CSRMatrixI(hypre_ParCSRMatrixDiag((hypre_ParCSRMatrix*)A)),
+                   (n + 1) * sizeof(HYPRE_Int));
+      for (HYPRE_Int i = 0; i < n; ++i) nc[i] = I[i + 1] - I[i];
+      gpu::alloc(&d_ncols_f, n * sizeof(HYPRE_Int));
+      gpu::to_device(d_ncols_f, nc.data(), n * sizeof(HYPRE_Int));
+      d_rows_f = d_rows;
+      d_rows = nullptr;
+    }
+#endif
+    if (d_rows) gpu::release(d_rows);
+    gpu::release(d_b); gpu::release(d_zero);
   }
 
   void zero_x() { HYPRE_ParVectorSetConstantValues(x, 0.0); }
@@ -347,15 +480,25 @@ struct HypreDriver {
   }
 
   template <class S>
-  static void complexities(HYPRE_Solver amg, S& st) {
-    auto* data = (hypre_ParAMGData*)amg;
-    int L = hypre_ParAMGDataNumLevels(data);
-    hypre_ParCSRMatrix** As = hypre_ParAMGDataAArray(data);
+  static void complexities(HYPRE_Solver amg, S& st, bool single = false) {
+    std::vector<double> lr, lz;
+    if (single) {
+#ifdef HYPRE_MIXED_PRECISION
+      amg_levels_flt(amg, lr, lz);
+#endif
+    } else {
+      auto* data = (hypre_ParAMGData*)amg;
+      hypre_ParCSRMatrix** As = hypre_ParAMGDataAArray(data);
+      for (int l = 0; l < hypre_ParAMGDataNumLevels(data); ++l) {
+        hypre_ParCSRMatrixSetDNumNonzeros(As[l]);
+        lz.push_back(hypre_ParCSRMatrixDNumNonzeros(As[l]));
+        lr.push_back((double)hypre_ParCSRMatrixGlobalNumRows(As[l]));
+      }
+    }
+    int L = (int)lr.size();
     double nnz0 = 0, nnz = 0, rows0 = 0, rows = 0;
     for (int l = 0; l < L; ++l) {
-      hypre_ParCSRMatrixSetDNumNonzeros(As[l]);
-      double z = hypre_ParCSRMatrixDNumNonzeros(As[l]);
-      double r = (double)hypre_ParCSRMatrixGlobalNumRows(As[l]);
+      double z = lz[l], r = lr[l];
       if (l == 0) { nnz0 = z; rows0 = r; }
       nnz += z; rows += r;
       st.level_rows.push_back(r); st.level_nnz.push_back(z);
@@ -371,6 +514,13 @@ struct HypreDriver {
     std::string solver_name;
     for (auto& c : cfg) if (c.section == "solver") solver_name = c.value;
     if (solver_name.empty()) throw std::runtime_error("config has no 'solver' line");
+    const std::string precision = rq.get("precond_precision", "double");
+    if (precision != "double" && precision != "single")
+      throw std::runtime_error("precond_precision '" + precision + "' (double or single)");
+    const bool single = precision == "single";
+#ifndef HYPRE_MIXED_PRECISION
+    if (single) throw std::runtime_error("precond_precision single: hypre is not built with precision=mixed");
+#endif
 
     // Global (backend) settings apply to the whole library and cannot be read back: set them before
     // building solvers, and ask the dispatcher for a fresh driver afterwards (result key
@@ -397,15 +547,30 @@ struct HypreDriver {
     st.mem_baseline = mem.baseline();
     std::unique_ptr<Krylov> k;
     HYPRE_Solver amg = nullptr;
+#ifdef HYPRE_MIXED_PRECISION
+    FloatAmg famg;  // precond_precision single: amg wrapped with its float vectors
+#endif
     bool first = true;
     int nsetup = 0;  // the first m.warmup setups are warm-up ones (their solve records the residual history)
     const double bnorm = norm2(hb);
     auto release = [&] {
+#ifdef HYPRE_MIXED_PRECISION
+      if (single) { famg.amg = amg; famg.destroy(); amg = nullptr; }
+      destroy_float_A();
+#endif
       if (amg) { HYPRE_BoomerAMGDestroy(amg); amg = nullptr; }
       bj.destroy();
       if (k) { k->destroy(); k.reset(); }
     };
     auto new_amg = [&](HYPRE_Solver& s) {
+#ifdef HYPRE_MIXED_PRECISION
+      if (single) {
+        check(HYPRE_BoomerAMGCreate_pre(SINGLE, &s), "BoomerAMGCreate (float)");
+        HYPRE_BoomerAMGSetTol_pre(SINGLE, s, 0.0);
+        HYPRE_BoomerAMGSetMaxIter_pre(SINGLE, s, 1);
+        return;
+      }
+#endif
       check(HYPRE_BoomerAMGCreate(&s), "BoomerAMGCreate");
       HYPRE_BoomerAMGSetTol(s, 0.0);  // one V-cycle per application (override with MaxIter/Tol)
       HYPRE_BoomerAMGSetMaxIter(s, 1);
@@ -413,8 +578,16 @@ struct HypreDriver {
     auto setup = [&] {
       k = std::make_unique<Krylov>(Krylov{solver_name});
       k->create();
-      double t_blocks = 0;  // extraction of the diagonal blocks is part of the setup
+      double t_blocks = 0;  // extraction of the diagonal blocks (or the float copy of A) is part of the setup
       if (bj.split.empty()) {
+#ifdef HYPRE_MIXED_PRECISION
+        if (single) {
+          gpu::sync();
+          double t = now();
+          make_float_A();
+          t_blocks = now() - t;
+        }
+#endif
         new_amg(amg);
       } else {
         double t = now();
@@ -425,14 +598,25 @@ struct HypreDriver {
       }
       for (auto& c : cfg) {
         if (c.section == "solver_param") k->set(c.key, c.value);
-        if (c.section == "precond_param") set_amg_param(amg, c.key, c.value);
+        if (c.section == "precond_param") {
+#ifdef HYPRE_MIXED_PRECISION
+          PrecisionScope ps(single ? SINGLE : HYPRE_REAL_DOUBLE);
+#endif
+          set_amg_param(amg, c.key, c.value);
+        }
         if (c.section == "block_param") set_amg_param(bj.amg[block_index[c.block]], c.key, c.value);
       }
       if (nsetup++ < m.warmup) {  // warm-up: per-iteration norms printed (and parsed) for the residual history
         k->set("PrintLevel", "2");
         k->set("Logging", "1");
       }
-      if (bj.split.empty()) k->set_precond(amg);
+      if (bj.split.empty() && single) {
+#ifdef HYPRE_MIXED_PRECISION
+        famg.amg = amg;
+        k->set_precond((HYPRE_Solver)&famg, FloatAmg::solve, FloatAmg::setup);
+        k->set_precond_matrix(Af);
+#endif
+      } else if (bj.split.empty()) k->set_precond(amg);
       else k->set_precond((HYPRE_Solver)&bj, BlockJacobi::solve, BlockJacobi::setup);
       gpu::sync();
       double t0 = now();
@@ -459,7 +643,7 @@ struct HypreDriver {
         st.relres_true.push_back(true_relres(hA, x_host(), hb));
         if (first) {
           first = false;
-          if (amg) complexities(amg, st);
+          if (amg) complexities(amg, st, single);
           for (size_t b = 0; b < bj.split.size(); ++b) {
             BlockStats bs;
             bs.name = bj.split[b].name;

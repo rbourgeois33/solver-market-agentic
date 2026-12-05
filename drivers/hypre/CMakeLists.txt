@@ -19,5 +19,13 @@ add_executable(sma_hypre hypre_driver.cpp ${_gen}/hypre_params.inc)
 target_include_directories(sma_hypre PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../common ${_gen})
 target_link_libraries(sma_hypre PRIVATE HYPRE::HYPRE MPI::MPI_CXX ${SMA_GPU_LIBS} $<$<BOOL:${OpenMP_CXX_FOUND}>:OpenMP::OpenMP_CXX>)
 target_compile_definitions(sma_hypre PRIVATE ${SMA_GPU_DEFS})
+# hypre built with precision=mixed (deck precond_precision): the float hierarchy statistics are read in a
+# source compiled for hypre's float build.
+find_file(HYPRE_CONFIG_H HYPRE_config.h PATHS ${_hypre_inc} NO_DEFAULT_PATH REQUIRED)
+file(STRINGS ${HYPRE_CONFIG_H} _hypre_mixed REGEX "^#define HYPRE_MIXED_PRECISION 1")
+if(_hypre_mixed)
+  target_sources(sma_hypre PRIVATE amg_levels_flt.cpp)
+  set_source_files_properties(amg_levels_flt.cpp PROPERTIES COMPILE_DEFINITIONS MP_BUILD_SINGLE)
+endif()
 install(TARGETS sma_hypre)
 install(FILES ${_gen}/hypre_params.json DESTINATION share/sma/params)

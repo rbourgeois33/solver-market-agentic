@@ -227,3 +227,11 @@ def test_derive_muelu_nested_sweep(decks, monkeypatch):
     V.derive(str(decks / "m01.yaml"), "m02.yaml", ["chebyshev: ratio eigenvalue=20"], [], [], None, decks)
     assert load(decks / "m02.yaml")["precond_params"]["smoother: params"] == \
         {"chebyshev: degree": 2, "chebyshev: ratio eigenvalue": 20}
+
+
+def test_derive_precond_precision_top_level(decks):
+    (decks / "h01.yaml").write_text("lib: hypre\nsolver: pcg\nprecond_params: {CoarsenType: 8}\n")
+    V.derive(str(decks / "h01.yaml"), "h02.yaml", ["precond_precision=single"], [], [], None, decks)
+    d = load(decks / "h02.yaml")
+    assert d["precond_precision"] == "single" and "precond_precision" not in d["precond_params"]
+    D.load(decks / "h02.yaml")

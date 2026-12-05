@@ -104,3 +104,43 @@ def test_nullspace_key_petsc_only(tmp_path):
         petsc(nullspace="rigid")
     with pytest.raises(D.DeckError, match="PETSc deck key"):
         D.validate({"lib": "hypre", "solver": "pcg", "nullspace": "constant"})
+
+
+def hypre(**kw):
+    return D.validate({"lib": "hypre", "solver": "pcg", **kw})
+
+
+def test_precond_precision_single(tmp_path):
+    req = D.translate(hypre(precond_precision="single", precond_params={"CoarsenType": 8}), 1e-8, tmp_path)
+    assert req["precond_precision"] == "single"
+    assert "precision" not in (tmp_path / "hypre.cfg").read_text()
+
+
+def test_precond_precision_double_is_the_default_request(tmp_path):
+    a = D.translate(hypre(precond_precision="double"), 1e-8, tmp_path / "a")
+    b = D.translate(hypre(), 1e-8, tmp_path / "b")
+    assert "precond_precision" not in a
+    assert {k: v for k, v in a.items() if k != "config"} == {k: v for k, v in b.items() if k != "config"}
+
+
+@pytest.mark.parametrize("solver", ["gmres", "fgmres", "bicgstab"])
+def test_precond_precision_single_solvers(solver):
+    hypre(solver=solver, precond_precision="single")
+
+
+@pytest.mark.parametrize("deck, match", [
+    ({"solver": "lgmres", "precond_precision": "single"}, "needs solver one of"),
+    ({"solver": "cogmres", "precond_precision": "single"}, "needs solver one of"),
+    ({"precond_precision": "half"}, "expected one of"),
+    ({"precond_precision": "single", "split": {"u": [0, 5], "p": [5, 8]},
+      "blocks": {"u": {}, "p": {}}}, "not available with a split"),
+])
+def test_precond_precision_refused(deck, match):
+    with pytest.raises(D.DeckError, match=match):
+        hypre(**deck)
+
+
+@pytest.mark.parametrize("lib", ["petsc", "muelu"])
+def test_precond_precision_hypre_only(lib):
+    with pytest.raises(D.DeckError, match="hypre deck key"):
+        D.validate({"lib": lib, "solver": "cg", "precond_precision": "single"})

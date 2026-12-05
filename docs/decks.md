@@ -13,6 +13,7 @@ backend_params: {...} # library-wide GPU settings (hypre, petsc)
 split: {...}          # optional: block preconditioners, see below
 blocks: {...}         # hypre with split: only
 nullspace: constant   # petsc only, optional: see "Singular systems"
+precond_precision: single   # hypre only, optional (default double): see "Driver notes"
 ```
 
 Write variants with `sma derive BASE NEW --set KEY=VALUE --unset KEY` (or `--sweep KEY V1 V2 ...`) rather
@@ -95,6 +96,15 @@ for that run, so they apply and never leak into later runs.
 MueLu `"half precision": true` is handled by the driver, not by MueLu (upstream only the Stratimikos
 adapter implements it; `CreateTpetraPreconditioner` accepts and ignores it): float copy of A, MueLu
 hierarchy in float, applied in the double-precision Belos solve. The float copy counts in the setup time.
+
+hypre `precond_precision: single` (top-level deck key; hypre built with `precision=mixed`): BoomerAMG in
+single precision under the double-precision Krylov method, with hypre's mixed-precision API
+(`Set<Solver>PrecondMatrix`, `HYPRE_BoomerAMG{Setup,Solve}_pre`; the driver converts the vectors itself, since
+hypre 3.2.1's `HYPRE_BoomerAMGSolve_mp` rounds the Krylov residual to float). Each setup converts A's values to float on
+the GPU and assembles a float matrix (counted in the setup time); each preconditioner application converts
+the residual to float and the correction back to double (counted in the solve time). `precond_params` are set
+in the float BoomerAMG as usual. With pcg, gmres, fgmres and bicgstab only (hypre has no separate
+preconditioner matrix for lgmres and cogmres), and not with `split:`.
 
 Residual history: every driver records the residual norms of the untimed warm-up solve in `result.json`
 (`residual_history`, relative to the first norm; `residual_history_norm` says which norm the library

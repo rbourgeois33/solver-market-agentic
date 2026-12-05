@@ -11,7 +11,7 @@ import yaml
 
 from . import deck as deckmod
 
-TOP_SCALARS = ("lib", "solver", "comment", "nullspace")
+TOP_SCALARS = ("lib", "solver", "comment", "nullspace", "precond_precision")
 PATH_ROOTS = (*deckmod.SECTIONS, "split", "blocks")
 
 
@@ -116,7 +116,7 @@ def resolve(d: dict, key: str, for_set: bool = True) -> tuple:
     """Path of `key` in deck d. A dotted key is a path: `a.b.c` with a = a section, split or blocks: that
     path; otherwise `a` is found where it is in the deck (once) or, for --set, placed as a new key would be,
     and b.c follows it (e.g. "smoother: params.chebyshev: degree"). Catalogue keys never contain '.'.
-    A top-level scalar (lib, solver, comment, nullspace): itself. Else the one place the key already is
+    A top-level scalar (lib, solver, comment, nullspace, precond_precision): itself. Else the one place the key already is
     (anywhere in the deck), or, for a new key (--set), its place (new_place)."""
     if key in TOP_SCALARS:
         return (key,)

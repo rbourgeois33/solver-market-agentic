@@ -17,6 +17,10 @@ SECTIONS = ("solver_params", "precond_params", "backend_params")
 # All run on the GPU: vector/matvec work through the ParKrylov function table (device ParVectors), only
 # the small Hessenberg/Givens arrays on the host (hypre-3.2.1 src/krylov/{gmres,lgmres,cogmres}.c).
 HYPRE_SOLVERS = ("pcg", "gmres", "fgmres", "lgmres", "cogmres", "bicgstab")
+# precond_precision: single -> BoomerAMG on a float copy of A under the double Krylov method. hypre has a
+# separate preconditioner matrix (Set<Solver>PrecondMatrix) only for these solvers.
+HYPRE_SINGLE_SOLVERS = ("pcg", "gmres", "fgmres", "bicgstab")
+PRECISIONS = ("double", "single")
 SPLIT_NAME = re.compile(r"^[A-Za-z0-9]+$")                 # becomes a PETSc option prefix
 FIELDSPLIT_PREFIX = re.compile(r"^(?:fieldsplit_[A-Za-z0-9]+_)*")
 
@@ -49,7 +53,7 @@ def load(path: str | Path, nrows: int | None = None) -> dict:
 def validate(d: dict, nrows: int | None = None) -> dict:
     if not isinstance(d, dict):
         raise DeckError("deck must be a mapping")
-    extra = set(d) - {"lib", "solver", *SECTIONS, "comment", "split", "blocks", "nullspace"}
+    extra = set(d) - {"lib", "solver", *SECTIONS, "comment", "split", "blocks", "nullspace", "precond_precision"}
     if extra:
         raise DeckError(f"unknown top-level keys: {sorted(extra)}")
     if d.get("lib") not in LIBS:
@@ -74,7 +78,23 @@ def validate(d: dict, nrows: int | None = None) -> dict:
     if d["lib"] == "petsc":
         _validate_petsc(d)
     _validate_split(d, nrows)
+    _validate_precision(d)
     return d
+
+
+def _validate_precision(d: dict) -> None:
+    if "precond_precision" not in d:
+        return
+    p = d["precond_precision"]
+    if d["lib"] != "hypre":
+        raise DeckError("precond_precision: is a hypre deck key (BoomerAMG in single precision)")
+    if p not in PRECISIONS:
+        raise DeckError(f"precond_precision: {p!r}, expected one of {PRECISIONS}")
+    if p == "single" and d["solver"] not in HYPRE_SINGLE_SOLVERS:
+        raise DeckError(f"precond_precision: single needs solver one of {HYPRE_SINGLE_SOLVERS} (hypre has no "
+                        f"separate preconditioner matrix for {d['solver']})")
+    if p == "single" and d.get("split"):
+        raise DeckError("precond_precision: single is not available with a split (monolithic BoomerAMG only)")
 
 
 def _validate_petsc(d: dict) -> None:
@@ -246,6 +266,8 @@ def translate(d: dict, tol: float, out_dir: Path) -> dict:
         req["config"] = str(out_dir / "petsc.opts")
         if d.get("nullspace"):
             req["nullspace"] = d["nullspace"]
+    if d.get("precond_precision") == "single":  # double: the default, no key (same request as before)
+        req["precond_precision"] = "single"
     if d.get("split"):  # one 'split <name> <start> <end>' line per block, in row order
         (out_dir / "split.txt").write_text("".join(f"split {n} {a} {b}\n" for n, (a, b) in d["split"].items()))
         req["split"] = str(out_dir / "split.txt")
