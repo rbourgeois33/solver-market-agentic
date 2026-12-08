@@ -6,6 +6,7 @@ eigenvalue estimates (Lanczos) only with eigs=True.
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -516,7 +517,16 @@ def brief(r: dict, zoom: str | None = None) -> str:
     'all'), the rows around it (the analysis' zoom table), to pin the exact first row of the next field."""
     if "structure" not in r:
         return "the analysis is empty or incomplete: the system must be prepared again (sma prepare)"
-    lines = [summary(r)]
+    # older analyses name the tools `sma-tools`; two detectors finding the same blocks give the same hint twice
+    seen, lines = {}, []
+    for ln in summary(r).replace("sma-tools ", "sma ").splitlines():
+        m = re.match(r"(\s*- )(\w+) (detector finds .*)", ln)
+        if m and m.group(3) in seen:
+            lines[seen[m.group(3)]] = lines[seen[m.group(3)]].replace(" detector finds", f" (and {m.group(2)}) detector finds", 1)
+            continue
+        if m:
+            seen[m.group(3)] = len(lines)
+        lines.append(ln)
     cands = (r.get("blocks") or {}).get("candidate_splits") or []
     for i, c in enumerate(cands):
         found = ", ".join(f"{k} at {v['row']}" for k, v in c["found_by"].items())
