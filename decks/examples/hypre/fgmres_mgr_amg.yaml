@@ -5,7 +5,7 @@ comment: >
 lib: hypre
 solver: fgmres
 precond: mgr
-solver_params: {MaxIter: 1000, TwoNorm: 1}
+solver_params: {MaxIter: 1000}
 split: {b0: [0, 1000], b1: [1000, 1500]}
 mgr_levels: [[b1]]
 precond_params: {LevelFRelaxType: [2], LevelInterpType: [2], LevelRestrictType: [0], CoarseGridMethod: [0]}
