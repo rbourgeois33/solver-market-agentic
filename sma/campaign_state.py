@@ -139,6 +139,48 @@ class Campaign:
         f = Path(self.params["system"]) / "system.json"
         return json.loads(f.read_text())["nrows"] if f.exists() else None
 
+    # ------------------------------------------------------------ sessions (set by the orchestrator)
+    @staticmethod
+    def session() -> int | None:
+        """The agent session this process runs in ($SMA_SESSION, set by `sma campaign`), else None."""
+        v = os.environ.get("SMA_SESSION")
+        return int(v) if v and v.isdigit() else None
+
+    @staticmethod
+    def session_cap() -> int | None:
+        """Max runs per agent session ($SMA_SESSION_CAP, set by `sma campaign`; none when run by hand)."""
+        v = os.environ.get("SMA_SESSION_CAP")
+        return int(v) if v and v.isdigit() and int(v) > 0 else None
+
+    def session_runs(self, n: int | None) -> int:
+        """Runs submitted in session n (journaled and still pending)."""
+        if n is None:
+            return 0
+        k = sum(1 for e in self.journal() if e.get("session") == n and e.get("charged", True))
+        for rid in self.pending_runs():
+            try:
+                pe = json.loads((self.dir / "runs" / rid / "pending.json").read_text())["entry"]
+            except (OSError, ValueError, KeyError):
+                continue
+            k += pe.get("session") == n
+        return k
+
+    def check_session_cap(self, new: int) -> None:
+        """Refuses `new` more runs past the session cap (no budget used): the agent then records its
+        conclusions and stops, and the orchestrator relaunches a fresh session."""
+        cap, n = self.session_cap(), self.session()
+        if cap is None or n is None:
+            return
+        done = self.session_runs(n)
+        if done + new > cap:
+            left = max(0, cap - done)
+            raise SystemExit(
+                f"session cap: {done}/{cap} runs in this session" + (f", {left} left (submit at most {left})"
+                                                                     if left else "") +
+                ". No budget used." + ("" if left else " Update reasoning.md now (results, conclusions, "
+                                       "the plan for the next runs), then stop: you will be relaunched in a "
+                                       "fresh session with your files."))
+
     def best(self) -> dict | None:
         ok = [e for e in self.journal() if e.get("valid")]
         return min(ok, key=lambda e: e["cost"]) if ok else None
@@ -171,8 +213,32 @@ class Campaign:
         # worker, which never runs two timings concurrently.
         with open(self.dir / ".lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            self.check_session_cap(1)
             rid = self.submit(deck_path, why, timeout)
             return self.record(rid, self.wait(rid, timeout, poll))
+
+    def submit_and_wait_many(self, decks: list[str], why: str, timeout: float = 900,
+                             poll: float = 2.0) -> list[tuple[str, dict | str]]:
+        """Several decks in one call (a planned sweep): each is checked and submitted, then the results are
+        waited for in order. Returns (deck, journal entry) or (deck, rejection message) per deck."""
+        with open(self.dir / ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.check_session_cap(len(decks))
+            if len(decks) > self.remaining():
+                raise SystemExit(f"{len(decks)} decks but {self.remaining()} configuration(s) of budget left "
+                                 "(no budget used)")
+            out: list = [None] * len(decks)
+            rids = []
+            for i, dp in enumerate(decks):
+                try:
+                    rids.append((i, self.submit(dp, why, timeout)))
+                except deckmod.DeckError as err:
+                    out[i] = (dp, f"deck rejected (no budget used): {err}")
+                except SystemExit as err:
+                    out[i] = (dp, str(err))
+            for i, rid in rids:
+                out[i] = (decks[i], self.record(rid, self.wait(rid, timeout, poll)))
+            return out
 
     def submit(self, deck_path: str, why: str, timeout: float = 900) -> str:
         """Checks the deck, writes runs/<id>/ and the worker request. runs/<id>/pending.json holds the partial
@@ -195,7 +261,8 @@ class Campaign:
             shutil.rmtree(rdir)
             raise
         (rdir / "deck.yaml").write_text(Path(deck_path).read_text())
-        entry = {"id": rid, "submitted": time.time(), "why": why.strip(), "deck_file": Path(deck_path).name, "deck": d}
+        entry = {"id": rid, "submitted": time.time(), "why": why.strip(), "deck_file": Path(deck_path).name, "deck": d,
+                 "session": self.session()}
         (rdir / "pending.json").write_text(json.dumps({"entry": entry, "timeout": timeout}) + "\n")
         q = self.dir / "queue"
         (q / "requests").mkdir(parents=True, exist_ok=True)
@@ -324,6 +391,77 @@ def history_summary(h: list | None, norm: str | None = None) -> str | None:
     if ups:
         s += f", {ups} non-decreasing step(s)"
     return s + (f" [{norm}]" if norm else "") + " (warm-up solve; full list: sma show)"
+
+
+def _ms(x) -> str:
+    return "-" if x is None else f"{x * 1e3:.3g} ms" if x < 1 else f"{x:.3g} s"
+
+
+def _num(x) -> str:
+    return "-" if x is None else f"{x:,.0f}" if x >= 100 else f"{x:.3g}"
+
+
+def run_text(entry: dict) -> str:
+    """A run in 2-5 lines of text (what `sma run` prints; `sma show` has everything, `--json` the record)."""
+    r = entry["result"]
+    if r.get("infra_error"):
+        return f"run {entry['id']} ({entry.get('deck_file')}): NOT RUN, not charged: {r.get('error')}"
+    st = "VALID" if entry["valid"] else "NOT VALID" + ("" if entry.get("mem_ok", True) else " (memory limit)")
+    mem = r.get("gpu_mem_peak_bytes")
+    head = [f"cost {_ms(entry['cost'])}" if entry.get("cost") is not None else "cost -",
+            f"solve {_ms(r.get('t_solve_median'))}"
+            + (f" (first {_ms(r['t_solve_first'])})" if r.get("t_solve_first") is not None else ""),
+            f"setup {_ms(r.get('t_setup_median'))}"
+            + (f" (eff {_ms(r['t_setup_eff'])})" if r.get("t_setup_eff") not in (None, r.get("t_setup_median")) else ""),
+            f"{r.get('iterations')} its", f"relres {r['true_relres']:.1e}" if r.get("true_relres") is not None else "",
+            f"mem {mem / 2**30:.2f} GiB" if mem else ""]
+    out = [f"run {entry['id']} ({entry.get('deck_file')}): {st} | " + " | ".join(h for h in head if h)]
+    rows, nnz = r.get("level_rows") or [], r.get("level_nnz") or []
+    if rows and len(rows) == len(nnz):
+        out.append(f"  hierarchy: {len(rows)} levels, opcx {_num(r.get('operator_complexity'))}, rows "
+                   + " ".join(_num(n) for n in rows) + ", nnz/row " + " ".join(f"{z / n:.1f}" if n else "-"
+                                                                       for n, z in zip(rows, nnz)))
+    for b in r.get("blocks") or []:
+        lv = b.get("levels", -1)
+        out.append(f"  block {b['name']} {b.get('rows')}: {b.get('precond')}"
+                   + (f", {lv} levels, opcx {_num(b.get('operator_complexity'))}" if lv and lv > 0 else ""))
+    hs = history_summary(r.get("residual_history"), r.get("residual_history_norm"))
+    if hs:
+        out.append("  residual: " + hs.replace(" (warm-up solve; full list: sma show)", " (warm-up solve)"))
+    if r.get("half_precision"):
+        out.append("  half precision: yes")
+    for k in ("converged_reason", "unused_options"):
+        if r.get(k) and (k != "converged_reason" or not entry["valid"]):
+            out.append(f"  {k}: {r[k]}")
+    err = r.get("error")
+    if err:
+        out.append("  error: " + (err if len(err) <= 600 else err[:300] + " [...] " + err[-250:]
+                                  + f" (full: runs/{entry['id']}/result.json)"))
+    return "\n".join(out)
+
+
+def footer_text(campaign: Campaign) -> str:
+    best = campaign.best()
+    s = (f"best so far: {best['id']} ({best.get('deck_file')}) {_ms(best['cost'])}" if best else "best so far: none")
+    s += f" | budget left {campaign.remaining()}/{campaign.params['budget']}"
+    cap, n = campaign.session_cap(), campaign.session()
+    if cap and n:
+        s += f" | session {n}: {campaign.session_runs(n)}/{cap} runs"
+    return s
+
+
+def status_text(campaign: Campaign) -> str:
+    p, j = campaign.params, campaign.journal()
+    best = campaign.best()
+    lim = p.get("mem_limit_bytes")
+    out = [footer_text(campaign) + f" | valid runs {sum(e['valid'] for e in j)}/{len(j)}",
+           f"campaign: lib {campaign.libs()[0] if len(campaign.libs()) == 1 else ','.join(campaign.libs())}, "
+           f"tol {p['tol']:g}, k {p['solves_per_setup']}, krylov {','.join(p['krylov'])}, amg {','.join(p['amg'])}, "
+           f"warm-up {p.get('warmup', 1)}, setups {p['setup_repeats']}, solves {p['solve_repeats']}, "
+           f"mem limit {f'{lim / 2**30:.1f} GiB' if lim else 'GPU capacity'}, system {p['system']}"]
+    if best:
+        out.append("best: " + run_text(best))
+    return "\n".join(out)
 
 
 def short(entry: dict, campaign: Campaign) -> dict:

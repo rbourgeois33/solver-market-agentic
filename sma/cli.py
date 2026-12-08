@@ -7,8 +7,12 @@ For people:
   build                build the libraries, the drivers and the parameter catalogues on this machine
   worker ACTION        start / stop / status of the GPU worker of a campaign
 The toolbox (what the agent uses; you can use it by hand too):
-  run DECK --why ...   benchmark one deck (1 unit of budget)
+  run DECK... --why .. benchmark decks (1 unit of budget each, up to 8 per call)
   status, report       budget and best so far / chart + ranked table
+  brief                the system analysis in a few lines
+  doc [TOPIC]          the deck reference for the campaign's library
+  note TEXT            append to reasoning.md
+  src REGEX            search the installed libraries' sources (capped)
   params LIB           every parameter LIB accepts; --gpu: the GPU rules
   gpu-check DECK       GPU status of every value of a deck (no run)
   split-stats SYSTEM   exact statistics of a split into contiguous row blocks
@@ -44,6 +48,23 @@ def cmd_prepare(a):
     return slurm.run_and_wait(a.on, cmd, f"sma-prepare-{Path(a.out).name}", slurm.job_options(a))
 
 
+def _split_stats_text(r: dict) -> str:
+    """block_stats() in a few lines (--json: the full record)."""
+    g = lambda x: "-" if x is None else f"{x:.3g}"
+    out = [f"splits at {r['splits']}; cross-block nnz {r['cross_nnz']:,} "
+           f"({r['cross_fraction_of_offdiag']:.1%} of the off-diagonal)"]
+    for b in r["blocks"]:
+        st = lambda k: b[k] if isinstance(b[k], dict) else {}
+        out.append(f"  {b['name']} rows [{b['rows'][0]}, {b['rows'][1]}) n={b['nrows']:,}: nnz/row "
+                   f"{g(st('nnz_per_row_full').get('mean'))} (in block {g(st('nnz_per_row_diag_block').get('mean'))}), "
+                   f"|diag| {g(st('abs_diag').get('min'))}..{g(st('abs_diag').get('max'))}, diag>0 {b['diag_positive']:,}, "
+                   f"symmetric {b['diag_block_symmetric']}, offdiag +{b['diag_block_offdiag_positive']:,} "
+                   f"-{b['diag_block_offdiag_negative']:,}, zero-sum rows {b['diag_block_rows_zero_sum(rel<1e-12)']:,}")
+    for c in r["coupling"]:
+        out.append(f"  coupling {c['from']}->{c['to']}: nnz {c['nnz']:,}, rel_fro {g(c['rel_fro'])}")
+    return "\n".join(out)
+
+
 def cmd_split_stats(a):
     """Exact per-block statistics of one split (e.g. to check a boundary read in the analysis zoom)."""
     from .analyze import block_stats
@@ -58,7 +79,8 @@ def cmd_split_stats(a):
         names, at = list(sp), [r[0] for r in list(sp.values())[1:]]
     else:
         at = [int(x) for x in a.at.split(",")]
-    print(json.dumps(block_stats(read_csr(csr, mmap=False), at, names), indent=1))
+    r = block_stats(read_csr(csr, mmap=False), at, names)
+    print(json.dumps(r, indent=1) if a.json else _split_stats_text(r))
 
 
 def _campaign(a):
@@ -69,24 +91,67 @@ def _campaign(a):
     return Campaign(c)
 
 
+MAX_RUN_DECKS = 8
+
+
 def cmd_run(a):
-    from .campaign_state import short
-    from .deck import DeckError
+    from .campaign_state import footer_text, run_text, short
+    if len(a.deck) > MAX_RUN_DECKS:
+        raise SystemExit(f"at most {MAX_RUN_DECKS} decks per call (no budget used)")
     c = _campaign(a)
-    try:
-        e = c.submit_and_wait(a.deck, a.why, timeout=a.timeout)
-    except DeckError as err:
-        raise SystemExit(f"deck rejected (no budget used): {err}")
-    print(json.dumps(short(e, c), indent=2))
+    res = c.submit_and_wait_many(a.deck, a.why, timeout=a.timeout)
+    if a.json:
+        print(json.dumps([short(e, c) if isinstance(e, dict) else {"deck": d, "rejected": e} for d, e in res],
+                         indent=1))
+        return 0
+    for d, e in res:
+        print(run_text(e) if isinstance(e, dict) else f"{Path(d).name}: {e}")
+    print(footer_text(c))
+    return 0 if any(isinstance(e, dict) for _, e in res) else 1
 
 
 def cmd_status(a):
-    from .campaign_state import short
+    from .campaign_state import short, status_text
     c = _campaign(a)
+    if not a.json:
+        print(status_text(c))
+        return
     j, best = c.journal(), c.best()
     print(json.dumps({"budget": c.params["budget"], "used": c.used(), "remaining": c.remaining(),
                       "valid_runs": sum(e["valid"] for e in j),
                       "best": short(best, c) if best else None, "params": c.params}, indent=2))
+
+
+def _system_dir(a) -> Path:
+    if a.system:
+        return Path(a.system)
+    return Path(_campaign(a).params["system"])
+
+
+def cmd_brief(a):
+    """The system analysis in a few lines (analysis.json is the full record)."""
+    from .analyze import brief
+    print(brief(json.loads((_system_dir(a) / "analysis.json").read_text()), a.zoom))
+
+
+def cmd_doc(a):
+    from .docview import render
+    lib = a.lib or (_campaign(a).libs()[0] if (a.campaign or os.environ.get("SMA_CAMPAIGN")) else None)
+    print(render(lib, a.topic))
+
+
+def cmd_note(a):
+    """Appends text to the campaign's reasoning.md (under a heading if --section)."""
+    c = _campaign(a)
+    text = a.text if a.text != "-" else sys.stdin.read()
+    with open(c.dir / "reasoning.md", "a") as f:
+        f.write((f"\n## {a.section}\n\n" if a.section else "\n") + text.rstrip() + "\n")
+    print(f"appended {len(text.rstrip())} characters to reasoning.md")
+
+
+def cmd_src(a):
+    from .srcgrep import grep
+    print(grep(a.regex, a.lib, a.max, a.glob))
 
 
 def cmd_worker(a):
@@ -181,7 +246,19 @@ def cmd_gpu_check(a):
     findings = classify(deckmod.load(a.deck), setup_measured=k > 0)
     for f in findings:
         f["refused"] = is_refused(f, k > 0)
-    print(json.dumps(findings, indent=1))
+    if a.json:
+        print(json.dumps(findings, indent=1))
+        return
+    # one line per value; the evidence only where it matters (refused or not known to run on the GPU)
+    for f in findings:
+        line = f"{f['key']} = {f['value']}: {f['status']}" + (" REFUSED" if f["refused"] else "")
+        if f["note"]:
+            line += f" ({f['note']})"
+        if f["source"] and (f["refused"] or f["status"] not in ("gpu", "exempt")):
+            line += f"\n    evidence: {f['source']}"
+        print(line)
+    n = sum(f["refused"] for f in findings)
+    print(f"{len(findings)} values checked, {n} refused" + ("" if n else ": the deck would run"))
 
 
 def main(argv=None):
@@ -225,18 +302,46 @@ def main(argv=None):
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--at", help="first row of each block after the first, e.g. 9000 or 9000,10500")
     g.add_argument("--deck", help="a deck with split: (its names are used)")
+    s.add_argument("--json", action="store_true", help="the full record (default: a few lines of text)")
     s.set_defaults(func=cmd_split_stats)
 
-    s = sub.add_parser("run", help="benchmark ONE deck (uses 1 unit of budget)")
-    s.add_argument("deck")
-    s.add_argument("--why", required=True, help="hypothesis this configuration tests")
+    s = sub.add_parser("run", help=f"benchmark decks (1 unit of budget each; up to {MAX_RUN_DECKS} per call)")
+    s.add_argument("deck", nargs="+", help=f"one deck, or up to {MAX_RUN_DECKS} for a planned sweep (run in order)")
+    s.add_argument("--why", required=True, help="hypothesis these configurations test")
     s.add_argument("--campaign")
-    s.add_argument("--timeout", type=float, default=900, help="seconds for the run once started")
+    s.add_argument("--timeout", type=float, default=900, help="seconds for each run once started")
+    s.add_argument("--json", action="store_true", help="the full records (default: a few lines per run)")
     s.set_defaults(func=cmd_run)
 
-    s = sub.add_parser("status", help="budget and best configuration so far")
+    s = sub.add_parser("status", help="budget, session runs, best configuration so far, campaign parameters")
     s.add_argument("--campaign")
+    s.add_argument("--json", action="store_true", help="the full record")
     s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("brief", help="the system analysis in a few lines (symmetry, diagonal, blocks, hints)")
+    s.add_argument("--system", help="system directory (default: the campaign's)")
+    s.add_argument("--zoom", metavar="CANDIDATE", help="rows around block candidate N (0, 1, ...) or 'all'")
+    s.add_argument("--campaign")
+    s.set_defaults(func=cmd_brief)
+
+    s = sub.add_parser("doc", help="the deck reference (docs/decks.md) for one library")
+    s.add_argument("topic", nargs="?", help="a section title substring (default: all sections)")
+    s.add_argument("--lib", choices=LIBS, help="default: the campaign's library")
+    s.add_argument("--campaign")
+    s.set_defaults(func=cmd_doc)
+
+    s = sub.add_parser("note", help="append text to the campaign's reasoning.md")
+    s.add_argument("text", help="the text ('-': read it from stdin)")
+    s.add_argument("--section", help="put it under a new '## SECTION' heading")
+    s.add_argument("--campaign")
+    s.set_defaults(func=cmd_note)
+
+    s = sub.add_parser("src", help="search the installed libraries' sources (capped output)")
+    s.add_argument("regex", help="extended regex (grep -E)")
+    s.add_argument("--lib", choices=LIBS, help="only this library's sources")
+    s.add_argument("--glob", help="only files matching this name pattern, e.g. '*.hpp'")
+    s.add_argument("--max", type=int, default=40, help="max matching lines shown")
+    s.set_defaults(func=cmd_src)
 
     s = sub.add_parser("report", help="evolution chart (report.png) + ranked table (report.md)")
     s.add_argument("--campaign")
@@ -280,6 +385,7 @@ def main(argv=None):
     s = sub.add_parser("gpu-check", help="GPU status of every value of a deck, and whether it would be refused (no run)")
     s.add_argument("deck")
     s.add_argument("--campaign", help="campaign, for k (host setup is refused when k > 0); default k = 0")
+    s.add_argument("--json", action="store_true", help="the findings as JSON, with every evidence string")
     s.set_defaults(func=cmd_gpu_check)
 
     s = sub.add_parser("derive", help="a deck from another one, key by key (YAML-aware, validated; no budget)",

@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import json
 import re
+import os
 import shutil
 import sys
 import threading
 import time
 from pathlib import Path
 
-RUN_CMD = re.compile(r"(?:^|[;&|]\s*|\s)sma(?:-tools)?\s+run\s+(\S+)")
+RUN_CMD = re.compile(r"(?:^|[;&|]\s*|\s)sma(?:-tools)?\s+run\s+((?:[^\s-]\S*\s*)+)")
 THINKING_MIN_S = 1.0  # shorter spells between two tool calls are not shown
 
 
@@ -124,8 +125,9 @@ def classify(tool: dict) -> tuple[str, str]:
     """('run', deck file name) for `sma run`, else ('tool', 'Name  full command or path')."""
     cmd = str(tool["input"].get("command", ""))
     m = RUN_CMD.search(cmd) if tool["name"] == "Bash" else None
-    if m:
-        return "run", Path(m.group(1).strip("'\"")).name
+    if m:  # one or several decks
+        decks = [Path(x.strip("'\"")).name for x in m.group(1).split()]
+        return "run", decks[0] if len(decks) == 1 else f"{decks[0]} +{len(decks) - 1}"
     what = cmd or tool["input"].get("file_path") or tool["input"].get("pattern") or tool["input"].get("description") or ""
     return "tool", f"{tool['name']}  {str(what).strip()}"
 
@@ -246,7 +248,9 @@ class StatusLine(threading.Thread):
         best = self.c.best()
         best_s = f", best {best['cost'] * 1e3:.2f} ms" if best else ""
         head = f"[{time.strftime('%H:%M:%S', time.localtime(since))}] {_fmt(now - since):>5}  "
-        return f"{head}{' '.join(state.split())}  | session {n}, runs {self.c.used()}/{self.c.params['budget']}{best_s}"
+        cap = os.environ.get("SMA_SESSION_RUNS_SHOWN")  # set by the orchestrator (sma campaign --session-runs)
+        sess = f"session {n} ({self.c.session_runs(n)}/{cap} runs)" if cap and cap != "0" else f"session {n}"
+        return f"{head}{' '.join(state.split())}  | {sess}, budget {self.c.used()}/{self.c.params['budget']}{best_s}"
 
     def run(self):
         while not self.stop_evt.wait(self.period):

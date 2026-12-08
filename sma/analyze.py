@@ -511,6 +511,29 @@ def summary(r: dict) -> str:
     return "\n".join(lines)
 
 
+def brief(r: dict, zoom: str | None = None) -> str:
+    """`sma brief`: summary() plus the block candidates in one line each; with zoom (a candidate index or
+    'all'), the rows around it (the analysis' zoom table), to pin the exact first row of the next field."""
+    if "structure" not in r:
+        return "the analysis is empty or incomplete: the system must be prepared again (sma prepare)"
+    lines = [summary(r)]
+    cands = (r.get("blocks") or {}).get("candidate_splits") or []
+    for i, c in enumerate(cands):
+        found = ", ".join(f"{k} at {v['row']}" for k, v in c["found_by"].items())
+        lines.append(f"block candidate {i}: row {c['row']} ({found}), cross nnz {c['cross_nnz']:,} "
+                     f"({c['cross_fraction_of_offdiag']:.1%} of off-diag)")
+    if cands and zoom is None:
+        lines.append("approximate change points: `sma brief --zoom N` shows the rows around candidate N; "
+                     "check a split with `sma split-stats SYSTEM --at ROW`")
+    if zoom is not None:
+        pick = range(len(cands)) if zoom == "all" else [int(zoom)]
+        for i in pick:
+            c = cands[i]
+            lines.append(f"candidate {i} zoom ({' | '.join(c['zoom_columns'])}):")
+            lines += ["  " + " ".join(str(x) for x in row) for row in c["zoom"]]
+    return "\n".join(lines)
+
+
 def analyze_system(csr: Path, eigs: bool = False, force: bool = False) -> dict:
     """analysis.json next to A.csr: computed, or reused when it matches this A.csr and b.vec (sha256) and version."""
     from .convert import sha256

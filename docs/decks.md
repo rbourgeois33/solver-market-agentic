@@ -87,6 +87,7 @@ status of every value of a deck without running it; the statuses are listed in `
 
 ## Driver notes
 
+<!-- lib: petsc -->
 PETSc driver: `log_view: ""` prints the per-run PETSc log into `runs/<id>/lib.log` (driver restarted after
 it), with GPU event timing on (`-log_view_gpu_time`, so GPU events get a time instead of `n/a`); `sma log RUN`
 summarises it (top events, host flops, device-to-host copies), as well as `ksp_view` and `ksp_monitor` output.
@@ -94,6 +95,7 @@ GPU timing synchronizes around every event: such a run's t_solve is much slower 
 262k-row Poisson), so use it to see where time goes, not to compare costs; matrix options other than `mat_type` (e.g. `mat_cusparse_spmv_alg` in backend_params) get a fresh matrix
 for that run, so they apply and never leak into later runs.
 
+<!-- lib: muelu -->
 MueLu `"half precision": true` is handled by the driver, not by MueLu (upstream only the Stratimikos
 adapter implements it; `CreateTpetraPreconditioner` accepts and ignores it): float copy of A, MueLu
 hierarchy in float, applied in the double-precision Belos solve. The float copy counts in the setup time.
@@ -125,6 +127,7 @@ Solver advice for singular systems:
   GPU); hypre: `CycleRelaxType:3` set to a smoother (e.g. 18, l1-Jacobi) with `CycleNumSweeps:3` a few sweeps
   instead of the default Gaussian elimination (`sma params hypre --grep "Cycle(Relax|NumSweeps)"`); MueLu:
   `"coarse: type"` a smoother (e.g. `RELAXATION` / `CHEBYSHEV`) rather than a direct solver.
+<!-- lib: petsc -->
 - **PETSc `nullspace: constant`** (top-level deck key): the driver removes the constant from b (inside the
   timed solve) and attaches it as the null space of A, so KSP removes it from the iterates. It is what PETSc
   needs for an inconsistent b; `ksp_constant_null_space` alone (right null space only, b not projected) can

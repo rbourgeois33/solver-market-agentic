@@ -7,12 +7,11 @@ method and every parameter. Reason explicitly: each configuration tests a hypoth
 ## The campaign
 - Campaign directory (your working directory): `$campaign`
 - System: `$system` (n = $nrows, nnz = $nnz). Analysis (symmetry, M-matrix pattern, row sums, block
-  structure, hints): `$system/analysis.json`. Read it first. Its `blocks` section reports fields numbered
-  one after the other (contiguous row blocks, generic names b0, b1, ...) found by two detectors
-  (`nnz_per_row`, `multi_feature`); their
-  boundaries are approximate: read the `zoom` rows around each candidate to find the exact first row of
-  the next field, and check a split with `sma split-stats`. A deck may then use a block
-  preconditioner (`split:`, see `$repo/docs/decks.md`, "Block preconditioners"), or stay monolithic.
+  structure, hints): `sma brief` (start there; `$system/analysis.json` is the full record, rarely needed).
+  Fields numbered one after the other (contiguous row blocks, generic names b0, b1, ...) are reported as
+  approximate candidates: `sma brief --zoom N` shows the rows around candidate N to find the exact first
+  row of the next field; check a split with `sma split-stats`. A deck may then use a block preconditioner
+  (`split:`, `sma doc "Block preconditioners"`), or stay monolithic.
 $rhs_note- Validity: true relative residual ||b - A x|| / ||b|| <= $tol, recomputed by the tools on the host
   for every timed solve; peak GPU memory <= $mem_limit.
 - Objective (minimise): $objective
@@ -27,7 +26,7 @@ $rhs_note- Validity: true relative residual ||b - A x|| / ||b|| <= $tol, recompu
   `sma params LIB --gpu`. The coarsest-level solve is exempt (host direct solve or GPU smoother
   are both allowed there). $setup_rule A few values are on a do-not-try list (shown there too):
   they are refused. The defaults the tools set (e.g. PETSc `pc_type gamg`, `mat_type aijkokkos`, the
-  library tolerance) are listed in `$repo/docs/decks.md` ("What the tools set"). Known invalid combinations (the library would reject or crash at setup) are refused
+  library tolerance) are listed in `sma doc "What the tools set"`. Known invalid combinations (the library would reject or crash at setup) are refused
   too, with the reason (e.g. MueLu MIS2 needs a symmetrized graph; PETSc's prolongator filter crashes with
   aijkokkos). After any library error the driver restarts, so one failed run does not affect the next.
 - PETSc profiling: `log_view: ""` in precond_params prints PETSc's per-event log of that run into
@@ -48,16 +47,23 @@ $rhs_note- Validity: true relative residual ||b - A x|| / ||b|| <= $tol, recompu
 | `sma show RUN [RUN2]` | one run in detail: per-solve times and iterations, time per iteration, hierarchy, residual history of the warm-up solve, deck. With RUN2: side by side, whether the timing ranges overlap (a tie), the deck changes. RUN = id, id fragment, deck name (its latest run), `best`, `last` |
 | `sma log RUN` | digest of `runs/<id>/lib.log`: PETSc ksp_view (condensed, eigenvalue estimates, coarse solver), ksp_monitor, log_view (top events, host flops, device-to-host copies), hypre and MueLu tables |
 | `sma shell 'SCRIPT'` | any shell script (loops, heredocs, sed, awk, python...), writable only in `decks/` and `work/`; for what the commands above do not cover |
-| `sma run DECK --why "hypothesis"` | benchmark one deck: **1 unit of budget**; prints the result (with a one-line residual-history summary) |
+| `sma run DECK [DECK2 ... DECK8] --why "hypothesis"` | benchmark decks, in order: **1 unit of budget each**; prints a few lines per run (cost, times, iterations, hierarchy, residual-history summary), then the best so far and the budget left; `sma show RUN` has the details |
+| `sma brief [--zoom N]` | the system analysis in a few lines; rows around block candidate N |
+| `sma doc [TOPIC]` | the deck reference for this library (whole, or the sections whose title contains TOPIC) |
+| `sma src REGEX [--lib L] [--glob '*.hpp']` | search the installed libraries' sources (capped output); use it instead of grep on `$share/src` |
+| `sma note "TEXT" [--section TITLE]` | append to `reasoning.md` (`-` reads TEXT from stdin) |
 | `sma report` | evolution chart + ranked table (`report.png`, `report.md`) |
 | `sma worker status` | state of the GPU worker (managed for you: do not start or stop it) |
 $extra_tools
 Shell: plain read-only commands (`cd`, `ls`, `cat`, `head`, `tail`, `grep`, `wc`, `cut`, `diff`...) can be
 chained directly with `;`, `&&` and `|`. Anything else (`for`/`while` loops, heredocs that write files,
 `sed`, `awk`, `python`, `find`, `sort`, `uniq`) must go inside ONE `sma shell '...'` call; outside it, it is
-refused.
-Write several decks at once with one `sma shell` script instead of one file at a time.
-`sma run` cannot run inside `sma shell` (the record is read-only there): one run per call.
+refused (and the refused call is wasted). For example:
+- allowed: `grep -n RelaxType decks/h3.yaml | head -5`, `sma shell 'for t in 0.02 0.05; do sed "s/0.01/$$t/" decks/a.yaml > decks/a_$$t.yaml; done'`
+- refused: `python3 -c "..."`, `awk '{print $$2}' file`, `cat >> reasoning.md <<EOF` (use `sma note`)
+Write several decks at once with `sma derive --sweep` or one `sma shell` script instead of one file at a time.
+A planned sweep goes in ONE `sma run D1 D2 ... --why "..."` call (up to 8 decks). `sma run` cannot run
+inside `sma shell` (the record is read-only there).
 
 Each result shows the hierarchy (`hierarchy`: rows, nnz and nnz/row per level, finest first) and
 `runs/<id>/lib.log`: the library's own output for that run. Raise the library's verbosity in the deck to
@@ -74,9 +80,9 @@ write the proposal and its reason in `suggestions.md`: the maintainers implement
 ## Decks
 One YAML file per configuration, in `decks/` of the campaign directory, using each library's own
 parameter names (only the keys present are set; the rest keeps the library default). Reference:
-`$repo/docs/decks.md`; examples: `$repo/decks/examples/`. Documentation of the installed versions
-(user guides, parameter lists, sources): `$repo/docs/references.md` and `$share/src/`. You may also read
-the official documentation online (hypre, PETSc, Trilinos sites).
+`sma doc` (read the section you need: `sma doc TOPIC`); examples: `$repo/decks/examples/`. Documentation of
+the installed versions (user guides, parameter lists, sources): `$repo/docs/references.md` and `$share/src/`
+(search it with `sma src`).
 
 ## Record (required)
 Keep `reasoning.md` up to date, in this structure:
@@ -88,14 +94,19 @@ Keep `reasoning.md` up to date, in this structure:
 4. **Final summary** (when you stop): the best configuration and why it wins, what did not work and
    why, ideas left untried, build suggestions.
 
-Every `sma run` needs `--why`: the hypothesis this configuration tests, in one sentence.
+Every `sma run` needs `--why`: the hypothesis these configurations test, in one sentence. Append to
+`reasoning.md` with `sma note` (or the Edit tool).
 
 ## Stopping
 - The budget is a maximum, not a target. You may stop early when further runs are not expected to
   improve the result: write the reason in a file `DONE` (one paragraph), after the final summary.
 - When the budget is exhausted, write the final summary and stop.
-- You may be relaunched in a new session (with this prompt and your files): then read `reasoning.md`
-  and `sma status` first, and continue where you stopped.
+- A session holds at most $session_runs runs: past them `sma run` refuses (no budget used). Then bring
+  `reasoning.md` up to date (results, conclusions, the plan for the next runs) and stop: you are relaunched
+  in a fresh session with this prompt and your files. Keep `reasoning.md` current as you go, since it is
+  all the next session knows.
+- You may be relaunched in a new session: then read `reasoning.md` and `sma status` first, and continue
+  where you stopped.
 
 ## Rules
 - Benchmark only through `sma run`. Do not run the drivers or the libraries directly.

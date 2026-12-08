@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import re
 import shlex
 import shutil
@@ -43,9 +44,9 @@ from .campaign_state import Campaign, add_campaign_args, given
 from .status import StatusLine
 from .worker import control
 
-DOC_DOMAINS = ["hypre.readthedocs.io", "petsc.org", "trilinos.github.io", "docs.trilinos.org",
-               "github.com", "raw.githubusercontent.com", "gitlab.com"]
 NO_PROGRESS_SESSIONS = 2
+SESSION_RUNS = 15  # runs per agent session: the context (re-read at every request) stays short
+USAGE_WAIT_JITTER = 300  # s, random extra wait after a usage-limit reset: parallel campaigns do not restart together
 IDLE_TIMEOUT = control.IDLE_TIMEOUT
 # Claude Code checks shell redirections (> >>) against the Edit rules, but not the output-file ARGUMENTS of a
 # command: `sort -o FILE` and `uniq IN OUT` could overwrite the record. Commands that take one are therefore not
@@ -87,15 +88,16 @@ def settings(cdir: Path, system: Path, mode: str) -> dict:
         if r.suffix == "":
             allow.append(f"Read({a(r)}/**)")  # Read rules cover Read, Glob, Grep
     allow.append(f"Edit({a(cdir)}/**)")  # Edit rules cover Edit and Write
-    allow += [f"WebFetch(domain:{d})" for d in DOC_DOMAINS]
     record = ["journal.jsonl", "campaign.json", "runs/**", "queue/**", "transcripts/**", ".claude/**", "note.md"]
     deny = [f"Edit({a(cdir)}/{r})" for r in record]
     deny += [f"Bash(sma {c}:*)" for c in AGENT_FORBIDDEN]
-    return {"permissions": {"allow": allow, "deny": deny, "defaultMode": "dontAsk"}}
+    # auto-memory off: the campaign record (reasoning.md) is the agent's memory, and memory files would be
+    # loaded into every request of every session
+    return {"permissions": {"allow": allow, "deny": deny, "defaultMode": "dontAsk"}, "autoMemoryEnabled": False}
 
 
 # ------------------------------------------------------------------ prompt
-def prompt(c: Campaign, mode: str, session: int) -> str:
+def prompt(c: Campaign, mode: str, session: int, session_runs: int = SESSION_RUNS) -> str:
     p = c.params
     sysmeta = json.loads((Path(p["system"]) / "system.json").read_text())
     k = p["solves_per_setup"]
@@ -115,13 +117,14 @@ def prompt(c: Campaign, mode: str, session: int) -> str:
     rhs_note = ("- **The right-hand side was projected at prepare time**: A is singular (constant null space) and the "
                 f"given b had a constant component of {proj['floor_before']:.2e}*||b||, which no solver can remove. "
                 "`b.vec` is b - mean(b) (original in `b.orig.vec`); validity is measured against it. See "
-                "`$repo/docs/decks.md`, \"Singular systems\", for solver advice.\n" if proj else "")
+                "`sma doc \"Singular systems\"` for solver advice.\n" if proj else "")
     t = string.Template((REPO_DIR / "prompts" / "agent.md").read_text())
     return t.substitute(
         budget=p["budget"], campaign=c.dir, system=p["system"], nrows=sysmeta.get("nrows"), nnz=sysmeta.get("nnz"),
         tol=f"{p['tol']:g}", mem_limit=f"{lim / 2**30:.1f} GiB" if lim else "the GPU capacity",
         objective=objective, lib=", ".join(c.libs()), krylov=", ".join(p["krylov"]), amg=", ".join(p["amg"]),
         setup_repeats=p["setup_repeats"], solve_repeats=p["solve_repeats"], warmup=p.get("warmup", 1), extra_tools=extra,
+        session_runs=session_runs,
         repo=REPO_DIR, share=sma_work() / "share" / "sma", session_note=note,
         rhs_note=string.Template(rhs_note).safe_substitute(repo=REPO_DIR),
         setup_rule=("The setup is not measured here (k = 0): setup work on the host is allowed." if k == 0 else
@@ -136,7 +139,7 @@ def agent_cmd(agent: str, model: str | None, prompt_file: Path, settings_file: P
         cmd = ["claude", "-p", prompt_file.read_text(), "--permission-mode", "dontAsk",
                "--settings", str(settings_file), "--setting-sources", "", "--strict-mcp-config",
                *[x for d in extra_dirs for x in ("--add-dir", str(d))],
-               "--tools", "Bash,Read,Write,Edit,Glob,Grep,WebFetch",
+               "--tools", "Bash,Read,Write,Edit,Glob,Grep", "--disable-slash-commands",
                "--output-format", "stream-json", "--verbose"]
         return cmd + (["--model", model] if model else []) + (["--effort", effort] if effort else [])
     if agent.startswith("cmd:"):
@@ -178,6 +181,28 @@ def session_error(transcript: Path) -> str | None:
         if d.get("type") == "result":
             return str(d.get("result") or d.get("api_error") or "error") if d.get("is_error") else None
     return None
+
+
+def usage_limit_reset(transcript: Path) -> float | None:
+    """When the session ended on the plan's usage limit: the reset time (epoch seconds), else None."""
+    try:
+        lines = transcript.read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    reached, reset = False, None
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        info = (d.get("api_error_params") or {}).get("rate_limit_info") or {} if isinstance(d, dict) else {}
+        if info.get("resetsAt"):
+            reset = float(info["resetsAt"])
+        if d.get("type") == "result":  # the session's end: did it end on the usage limit?
+            reached = d.get("api_error") == "usage_limit_reached"
+    if not reached:
+        return None
+    return reset if reset else time.time() + 3600
 
 
 # ------------------------------------------------------------------ worker on demand
@@ -247,9 +272,10 @@ def finalize(c: Campaign, end_reason: str, sessions: list[dict], log) -> None:
               "| every configuration: deck, native inputs, full result | `runs/<id>/` (ids in report.md) |",
               "| raw record | [journal.jsonl](journal.jsonl) |",
               "| agent transcripts | `transcripts/` |", "",
-              "## Sessions", "", "| # | start | duration (min) | exit code | new runs |", "|---|---|---|---|---|"]
+              "## Sessions", "", "| # | start | duration (min) | exit code | new runs | ended by |", "|---|---|---|---|---|---|"]
     lines += [f"| {s['n']} | {time.strftime('%Y-%m-%d %H:%M', time.localtime(s['start']))} | "
-              f"{(s['end'] - s['start']) / 60:.1f} | {s['rc']} | {s['new_runs']} |" for s in sessions]
+              f"{(s['end'] - s['start']) / 60:.1f} | {s['rc']} | {s['new_runs']} | {s.get('reason', '')} |"
+              for s in sessions]
     (c.dir / "index.md").write_text("\n".join(lines) + "\n")
     log(f"final outputs: {c.dir / 'index.md'}")
 
@@ -335,7 +361,10 @@ def main(argv=None) -> int:
                     help="the worker exits after this many idle seconds")
     ap.add_argument("--note", help="text added to the agent's prompt in every session (e.g. a target to beat); "
                                    "saved in DIR/note.md, so a resume keeps it")
-    ap.add_argument("--max-sessions", type=int, default=20, help="max agent sessions")
+    ap.add_argument("--max-sessions", type=int, default=60, help="max agent sessions")
+    ap.add_argument("--session-runs", type=int, default=SESSION_RUNS,
+                    help="runs per agent session: past it `sma run` refuses and the agent is relaunched in a fresh "
+                         "session (shorter context, fewer tokens); 0 = no cap")
     ap.add_argument("--summary-timeout", type=int, default=600,
                     help="after a Ctrl-C: max seconds of the agent's summary session (0 = no summary session)")
     ap.add_argument("--no-agent", action="store_true",
@@ -361,6 +390,7 @@ def main(argv=None) -> int:
             p["budget"] = a.budget
             (cdir / "campaign.json").write_text(json.dumps(p, indent=2) + "\n")
     c = Campaign(cdir)
+    os.environ["SMA_SESSION_RUNS_SHOWN"] = str(max(0, a.session_runs))  # for the live status line
     if a.no_agent:
         print(f"campaign ready: {cdir} (budget {c.params['budget']}, used {c.used()})")
         return 0
@@ -385,8 +415,11 @@ def main(argv=None) -> int:
         olog.write(line + "\n")
         olog.flush()
 
+    # Claude Code: no auto-memory (reasoning.md is the memory); 5-minute prompt-cache writes instead of 1-hour
+    # ones (requests come every few seconds; a 1-hour write costs 2x input, a 5-minute one 1.25x)
     env = dict(os.environ, SMA_CAMPAIGN=str(cdir), SMA_WORK=str(sma_work()),
-               PATH=f"{REPO_DIR / 'bin'}:{os.environ.get('PATH', '')}")
+               PATH=f"{REPO_DIR / 'bin'}:{os.environ.get('PATH', '')}",
+               CLAUDE_CODE_DISABLE_AUTO_MEMORY="1", FORCE_PROMPT_CACHING_5M="1")
     env.pop("SMA_ALLOW_REBUILD", None)
     keeper = WorkerKeeper(c, a.mode, a.worker_time, a.idle_timeout, not a.no_exclusive, log)
 
@@ -403,9 +436,10 @@ def main(argv=None) -> int:
         pfile.write_text(text)
         before = c.used()
         s = {"n": n, "start": time.time()}
+        senv = dict(env, SMA_SESSION=str(n), SMA_SESSION_CAP=str(max(0, a.session_runs)))
         with open(tdir / f"session-{n:02d}.jsonl", "w") as out, open(tdir / f"session-{n:02d}.err", "w") as err:
             p = subprocess.Popen(agent_cmd(a.agent, a.model, pfile, sfile, cdir, add_dirs(cdir, system), a.effort), cwd=cdir,
-                                 env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL, start_new_session=True)
+                                 env=senv, stdout=out, stderr=err, stdin=subprocess.DEVNULL, start_new_session=True)
             if a.agent == "claude":  # the status reads Claude Code's transcript
                 status.start_session(n, tdir / f"session-{n:02d}.jsonl")
             try:
@@ -419,7 +453,16 @@ def main(argv=None) -> int:
                 status.end_session()
             s["rc"] = p.returncode
         s["end"], s["new_runs"] = time.time(), c.used() - before
+        s["session_runs"] = c.session_runs(n)
         return s
+
+    def record_session(s: dict) -> None:
+        with open(cdir / "sessions.jsonl", "a") as f:
+            f.write(json.dumps(s) + "\n")
+
+    def banner(msg: str) -> None:
+        """Restarts are visible: in the terminal / launch log and orchestrator.log."""
+        log("=" * 12 + f" {msg} " + "=" * 12)
 
     def shutdown(interrupted: bool) -> None:
         """Ends the campaign whatever the reason; each step runs even if an earlier one failed."""
@@ -441,7 +484,7 @@ def main(argv=None) -> int:
             try:
                 log(f"session {next_n}: summary after the interruption (max {a.summary_timeout} s; "
                     "Ctrl-C again to skip)")
-                s = run_session(next_n, prompt(c, a.mode, next_n) + INTERRUPTED_NOTE, kill_level=2,
+                s = run_session(next_n, prompt(c, a.mode, next_n, a.session_runs) + INTERRUPTED_NOTE, kill_level=2,
                                 deadline=time.time() + a.summary_timeout)
                 s["summary_only"] = True
                 sessions.append(s)
@@ -482,20 +525,26 @@ def main(argv=None) -> int:
                 end_reason = "agent wrote DONE"
                 break
             summary_only = c.remaining() <= 0
-            text = prompt(c, a.mode, n)
+            text = prompt(c, a.mode, n, a.session_runs)
             if summary_only:
                 text += ("\n**The budget is exhausted.** Do not run anything: write the final summary in "
                          "`reasoning.md` and stop.\n")
-            log(f"session {n} start (budget used {c.used()}/{c.params['budget']})")
+            banner(f"{cdir.name}: session {n} starts (budget used {c.used()}/{c.params['budget']}"
+                   + (f", at most {a.session_runs} runs in this session" if a.session_runs > 0 else "") + ")")
             s = run_session(n, text, kill_level=1)
             s["summary_only"] = summary_only
             next_n = n + 1
             sessions.append(s)
+            reset = usage_limit_reset(tdir / f"session-{n:02d}.jsonl") if a.agent == "claude" else None
+            capped = a.session_runs > 0 and s["session_runs"] >= a.session_runs
+            s["reason"] = ("usage limit" if reset else f"session cap ({a.session_runs} runs)" if capped
+                           else "agent exited")
+            record_session(s)
             log(f"session {n} end: rc {s['rc']}, {s['new_runs']} new runs, used {c.used()}/{c.params['budget']}")
             if stopper.level:
                 break
             err = session_error(tdir / f"session-{n:02d}.jsonl") if a.agent == "claude" else None
-            if err:
+            if err and not reset:
                 log(f"agent error: {err}")
                 if AUTH_ERROR.search(err):
                     end_reason = f"agent not logged in or not authorized ({err}): {NOT_LOGGED_IN}"
@@ -503,6 +552,22 @@ def main(argv=None) -> int:
             if summary_only:
                 end_reason = "budget exhausted"
                 break
+            if reset:  # wait for the plan's usage limit to reset, then relaunch (not an idle session)
+                until = reset + random.uniform(60, USAGE_WAIT_JITTER)
+                banner(f"{cdir.name}: session {n} ended: usage limit reached; waiting until "
+                       f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(until))}, then session {n + 1} "
+                       "(Ctrl-C to stop)")
+                while time.time() < until and not stopper.level:
+                    stopper.evt.wait(min(60.0, max(0.0, until - time.time())))
+                if stopper.level:
+                    break
+                continue
+            if (cdir / "DONE").exists():
+                end_reason = "agent wrote DONE"
+                break
+            if capped and c.remaining() > 0:
+                banner(f"{cdir.name}: session {n} ended: session cap ({s['session_runs']}/{a.session_runs} runs); "
+                       f"relaunching as session {n + 1} from reasoning.md (budget left {c.remaining()})")
             idle_sessions = idle_sessions + 1 if s["new_runs"] == 0 else 0
             if (cdir / "DONE").exists():
                 end_reason = "agent wrote DONE"
