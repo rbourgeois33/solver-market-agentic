@@ -17,6 +17,9 @@ SECTIONS = ("solver_params", "precond_params", "backend_params")
 # All run on the GPU: vector/matvec work through the ParKrylov function table (device ParVectors), only
 # the small Hessenberg/Givens arrays on the host (hypre-3.2.1 src/krylov/{gmres,lgmres,cogmres}.c).
 HYPRE_SOLVERS = ("pcg", "gmres", "fgmres", "lgmres", "cogmres", "bicgstab")
+# hypre preconditioners (deck `precond:`, default boomeramg): BoomerAMG (with split: sma's additive block-Jacobi,
+# one BoomerAMG per block), MGR (hypre's multigrid reduction on the split: blocks) and FSAI.
+HYPRE_PRECONDS = ("boomeramg", "mgr", "fsai")
 SPLIT_NAME = re.compile(r"^[A-Za-z0-9]+$")                 # becomes a PETSc option prefix
 FIELDSPLIT_PREFIX = re.compile(r"^(?:fieldsplit_[A-Za-z0-9]+_)*")
 
@@ -49,7 +52,7 @@ def load(path: str | Path, nrows: int | None = None) -> dict:
 def validate(d: dict, nrows: int | None = None) -> dict:
     if not isinstance(d, dict):
         raise DeckError("deck must be a mapping")
-    extra = set(d) - {"lib", "solver", *SECTIONS, "comment", "split", "blocks", "nullspace"}
+    extra = set(d) - {"lib", "solver", *SECTIONS, "comment", "split", "blocks", "nullspace", "precond", "mgr_levels"}
     if extra:
         raise DeckError(f"unknown top-level keys: {sorted(extra)}")
     if d.get("lib") not in LIBS:
@@ -58,6 +61,15 @@ def validate(d: dict, nrows: int | None = None) -> dict:
         raise DeckError("solver (native Krylov name) is required")
     if d["lib"] == "hypre" and d["solver"] not in HYPRE_SOLVERS:
         raise DeckError(f"hypre solver must be one of {HYPRE_SOLVERS}")
+    if ("precond" in d or "mgr_levels" in d) and d["lib"] != "hypre":
+        raise DeckError("precond: and mgr_levels: are hypre deck keys (the other libraries choose the "
+                        "preconditioner with their own parameters)")
+    if d["lib"] == "hypre":
+        d.setdefault("precond", "boomeramg")
+        if d["precond"] not in HYPRE_PRECONDS:
+            raise DeckError(f"hypre precond must be one of {HYPRE_PRECONDS}")
+        if ("mgr_levels" in d) != (d["precond"] == "mgr"):
+            raise DeckError("mgr_levels: is required with precond: mgr, and only there")
     for s in SECTIONS:
         if d.get(s) is None:
             d[s] = {}
@@ -97,6 +109,8 @@ def _validate_split(d: dict, nrows: int | None) -> None:
     if sp is None:
         if bl is not None:
             raise DeckError("blocks: needs a split: (the row ranges of the blocks)")
+        if d["lib"] == "hypre" and d["precond"] == "mgr":
+            raise DeckError("hypre precond: mgr needs a split: (its blocks are MGR's fields)")
         return
     if not isinstance(sp, dict) or len(sp) < 2:
         raise DeckError("split must map at least 2 block names to [start, end] row ranges")
@@ -112,7 +126,11 @@ def _validate_split(d: dict, nrows: int | None) -> None:
         prev = r[1]
     if nrows is not None and prev != nrows:
         raise DeckError(f"split covers rows [0, {prev}) but the matrix has {nrows} rows")
-    if d["lib"] == "hypre":
+    if d["lib"] == "hypre" and d["precond"] == "fsai":
+        raise DeckError("hypre precond: fsai takes no split: (it is a whole-matrix preconditioner)")
+    if d["lib"] == "hypre" and d["precond"] == "mgr":
+        _validate_mgr(d)
+    elif d["lib"] == "hypre":
         if not isinstance(bl, dict) or set(bl) != set(sp):
             raise DeckError(f"hypre with split: needs blocks: with exactly the split names {list(sp)}")
         if d["precond_params"]:
@@ -125,6 +143,58 @@ def _validate_split(d: dict, nrows: int | None) -> None:
         raise DeckError(f"blocks: is for hypre only ({d['lib']}: use native parameters, see docs/decks.md)")
     if d["lib"] == "petsc" and str(d["precond_params"].get("pc_type", "")) != "fieldsplit":
         raise DeckError("petsc with split: needs precond_params pc_type: fieldsplit")
+
+
+def mgr_roles(d: dict) -> dict[str, tuple[str, int]]:
+    """For an MGR deck: block name -> ("F", level) if that level eliminates exactly this block, or
+    ("coarse", nlevels) if it is the only block left after the last level."""
+    names = list(d["split"])
+    kept_prev, roles = names, {}
+    for lev, kept in enumerate(d["mgr_levels"]):
+        elim = [n for n in kept_prev if n not in kept]
+        if len(elim) == 1:
+            roles[elim[0]] = ("F", lev)
+        kept_prev = kept
+    if len(kept_prev) == 1:
+        roles[kept_prev[0]] = ("coarse", len(d["mgr_levels"]))
+    return roles
+
+
+def _validate_mgr(d: dict) -> None:
+    """mgr_levels: one list per MGR level, the blocks kept as C-points there (each level keeps a non-empty
+    strict subset of the previous one). blocks: optional; blocks.<name>.precond_params configures the
+    BoomerAMG that solves block <name>: the F-solver of the level that eliminates exactly that block, or the
+    coarse solver when it is the only block left."""
+    sp, lv, bl = d["split"], d["mgr_levels"], d.get("blocks") or {}
+    if not isinstance(lv, list) or not lv:
+        raise DeckError("mgr_levels: a list of levels, each a list of the blocks kept as C-points, e.g. [[b1]]")
+    prev = list(sp)
+    for i, kept in enumerate(lv):
+        if not isinstance(kept, list) or not kept or not all(isinstance(n, str) for n in kept):
+            raise DeckError(f"mgr_levels[{i}]: a non-empty list of block names")
+        if set(kept) - set(prev) or len(set(kept)) != len(kept):
+            raise DeckError(f"mgr_levels[{i}] = {kept}: names must be distinct blocks kept at the previous "
+                            f"level ({prev})")
+        if len(kept) == len(prev):
+            raise DeckError(f"mgr_levels[{i}] = {kept}: each level must eliminate at least one block")
+        prev = kept
+    if not isinstance(bl, dict):
+        raise DeckError("blocks: a mapping {name: {precond_params: {...}}}")
+    roles = mgr_roles(d)
+    for name, b in bl.items():
+        b = b or {}
+        if name not in sp:
+            raise DeckError(f"blocks {name}: not in the split")
+        if set(b) - {"precond_params"} or not isinstance(b.get("precond_params") or {}, dict):
+            raise DeckError(f"blocks {name}: only precond_params (a mapping) is allowed")
+        if name not in roles:
+            raise DeckError(f"blocks {name}: with MGR a block's BoomerAMG is the F-solver of the level that "
+                            "eliminates exactly that block, or the coarse solver when it is the only block "
+                            "left; block " + name + " is neither (give it no blocks: entry)")
+    for k, v in d["precond_params"].items():
+        if isinstance(v, (list, tuple)) and len(v) != len(lv):
+            raise DeckError(f"precond_params {k}: per-level list of {len(v)} values, but mgr_levels has "
+                            f"{len(lv)} level(s)")
 
 
 # ---------------------------------------------------------------- families
@@ -172,9 +242,12 @@ def _scalar(v) -> str:
 
 def to_hypre(d: dict, tol: float) -> str:
     """'section key value' lines, parsed by the hypre driver's setter table; with a split, one
-    'block_param <name> key value' line per BoomerAMG parameter of each block."""
+    'block_param <name> key value' line per BoomerAMG parameter of each block; 'precond <name>' and, for MGR,
+    'mgr_level <i> <block,...>' lines."""
     sp = {"Tol": tol, **d["solver_params"]}
-    lines = [f"solver {d['solver']}"]
+    lines = [f"solver {d['solver']}", f"precond {d.get('precond', 'boomeramg')}"]
+    for i, kept in enumerate(d.get("mgr_levels") or []):  # MGR: blocks kept as C-points at each level
+        lines.append(f"mgr_level {i} {','.join(kept)}")
     lines += [f"solver_param {k} {_scalar(v)}" for k, v in sp.items()]
     lines += [f"precond_param {k} {_scalar(v)}" for k, v in d["precond_params"].items()]
     for name, b in (d.get("blocks") or {}).items():

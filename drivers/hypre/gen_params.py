@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generate the hypre driver's parameter tables from the INSTALLED HYPRE_parcsr_ls.h.
 
-Every HYPRE_BoomerAMGSet<Name>, HYPRE_{PCG,GMRES,FlexGMRES,LGMRES,COGMRES,BiCGSTAB}Set<Name> (generic Krylov,
+Every HYPRE_BoomerAMGSet<Name>, HYPRE_MGRSet<Name>, HYPRE_FSAISet<Name>,
+HYPRE_{PCG,GMRES,FlexGMRES,LGMRES,COGMRES,BiCGSTAB}Set<Name> (generic Krylov,
 HYPRE_krylov.h) and HYPRE_ParCSR{PCG,GMRES,FlexGMRES,LGMRES,COGMRES,BiCGSTAB}Set<Name> whose
 arguments are plain values (or a value + level/cycle index, or a host array) becomes a deck
 parameter <Name>. Outputs:
@@ -28,7 +29,10 @@ SOLVERS = {"BoomerAMG": "amg", "ParCSRPCG": "pcg", "ParCSRGMRES": "gmres",
            "ParCSRBiCGSTAB": "bicgstab",
            # generic Krylov interface (HYPRE_krylov.h): applies to the ParCSR solvers, holds the docs
            "PCG": "pcg", "GMRES": "gmres", "FlexGMRES": "fgmres", "LGMRES": "lgmres", "COGMRES": "cogmres",
-           "BiCGSTAB": "bicgstab"}
+           "BiCGSTAB": "bicgstab",
+           # other preconditioners (deck `precond:`): MGR (block reduction, C-points from the deck's split:,
+           # set by the driver) and FSAI (factorized sparse approximate inverse)
+           "MGR": "mgr", "FSAI": "fsai"}
 KIND = {("HYPRE_Int",): "int", ("HYPRE_Real",): "real",
         ("HYPRE_Int", "HYPRE_Int"): "int_k", ("HYPRE_Real", "HYPRE_Int"): "real_k",
         ("HYPRE_Int *",): "int_array", ("HYPRE_Real *",): "real_array",
@@ -150,6 +154,10 @@ def main(headers: list[str], out_dir: str) -> None:
             reason = PER_ROW[name]
         elif kind is None:
             reason = "argument types " + ", ".join(types) + " (object, file or callback)"
+        elif name == "MaxCoarseLevels" and solver == "mgr":
+            reason = "set by the driver: the number of levels of the deck's mgr_levels"
+        elif solver == "mgr" and kind == "int_array":
+            pass  # per-level arrays (one entry per mgr_levels level); hypre copies them
         elif solver != "amg" and kind not in ("int", "real"):
             reason = "not a plain value"
         if reason:
@@ -162,6 +170,9 @@ def main(headers: list[str], out_dir: str) -> None:
                 "int_array": f"{fn}(s, int_array(v))", "real_array": f"{fn}(s, real_array(v))",
                 "count_real_array": f"{fn}(s, (HYPRE_Int)list_len(v), real_array(v))",
                 "flag": f"(to_int(v) ? {fn}(s) : 0)"}[kind]
+        if solver == "mgr" and kind == "int_array":  # MGR copies per-level arrays: free ours after the call
+            call = (f"[&]{{ HYPRE_Int* a = int_array(v); HYPRE_Int r = {fn}(s, a); "
+                    f"hypre_TFree(a, HYPRE_MEMORY_HOST); return r; }}()")
         indexed = "true" if kind.endswith("_k") else "false"
         row = (f'  {{"{name}", {{{indexed}, [](HYPRE_Solver s, const std::string& v, HYPRE_Int k) '
                f'{{ (void)k; return (HYPRE_Int){call}; }}}}}},')

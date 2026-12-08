@@ -336,15 +336,20 @@ def show(lib: str, grep: str | None = None, section: str | None = None, full: bo
     if lib in ("hypre", "muelu"):
         out.append(f"GPU rules for values (smoothers, coarsening, ...): sma params {lib} --gpu")
     if lib == "hypre":
-        out.append("deck key = <Name> (indexed kinds: \"<Name>:k\"); precond_params -> amg, "
-                   "solver_params -> the chosen solver. kinds: int real int_k real_k int_array real_array "
-                   "count_real_array flag")
+        out.append("deck key = <Name> (indexed kinds: \"<Name>:k\"); precond_params -> amg, or mgr / fsai with "
+                   "`precond: mgr|fsai` (blocks' precond_params -> amg); solver_params -> the chosen solver. "
+                   "kinds: int real int_k real_k int_array real_array count_real_array flag")
         for e in d["params"]:
             if (section is None or e["solver"] == section) and keep(e):
                 out.append(f"[{e['solver']}] {e['name']}  ({e['kind']})  {e['signature']}")
                 if e["doc"]:
                     out.append("    " + _short(e["doc"], full).replace("\n", "\n    "))
-        out.append("excluded: " + ", ".join(f"{e['solver']}:{e['name']} ({e['reason']})" for e in d["excluded"]))
+        exc = [e for e in d["excluded"] if (section is None or e["solver"] == section)
+               and (full or (rx is not None and rx.search(e["name"])))]
+        if exc:
+            out.append("excluded: " + ", ".join(f"{e['solver']}:{e['name']} ({e['reason']})" for e in exc))
+        elif not full:
+            out.append(f"({len(d['excluded'])} setters not exposed: --full, or a --grep matching their name)")
     elif lib == "muelu":
         parts = {"muelu": d["muelu"], "ifpack2": d["ifpack2"]}
         parts.update({f"belos:{k}": v for k, v in d["belos"].items() if isinstance(v, list)})
@@ -377,15 +382,39 @@ def show(lib: str, grep: str | None = None, section: str | None = None, full: bo
                        + ", ".join(teko["inverses"]))
     else:
         out.append("GPU rules for values (pc_type, ksp_type, mat_type ...): sma params petsc --gpu")
-        hidden = 0
+        hidden, seen = 0, set()
         for e in d["params"]:
             if not all_ and e["seen_in"] != "all" and all(_petsc_host_only_scenario(x) for x in e["seen_in"]):
                 hidden += 1
                 continue
             if (section is None or section.lower() in e["section"].lower()) and keep(e):
-                ctx = "" if e["seen_in"] == "all" else f"  [with: {'; '.join(e['seen_in'][:3])}" + \
-                      (f" +{len(e['seen_in']) - 3}" if len(e["seen_in"]) > 3 else "") + "]"
-                out.append(f"-{e['name']}  default={e['default']}  {_short(e['doc'], full)}{ctx}")
+                # one line per option of any split: fieldsplit_<name>_X -> fieldsplit_*_X
+                name = re.sub(r"fieldsplit_[A-Za-z0-9]+_", "fieldsplit_*_", e["name"])
+                if name in seen:
+                    continue
+                seen.add(name)
+                if e["seen_in"] == "all":
+                    ctx = ""
+                elif full:
+                    ctx = f"  [with: {'; '.join(e['seen_in'])}]"
+                else:
+                    ctx = f"  [only in {len(e['seen_in'])} setup(s); --full lists them]"
+                out.append(f"-{name}  default={e['default']}  {_short(e['doc'], full)}{ctx}")
         if hidden:
             out.append(f"({hidden} options of host-only PC types hidden; --all to show)")
-    return "\n".join(out)
+    return _cap(out, full)
+
+
+MAX_LINES, MAX_LINE = 60, 400
+
+
+def _cap(out: list[str], full: bool) -> str:
+    """Without --full: at most MAX_LINES lines of at most MAX_LINE characters (the agent narrows with --grep)."""
+    lines = "\n".join(out).split("\n")
+    if full:
+        return "\n".join(lines)
+    lines = [l if len(l) <= MAX_LINE else l[:MAX_LINE] + " ..." for l in lines]
+    if len(lines) > MAX_LINES:
+        lines = lines[:MAX_LINES] + [f"... {len(lines) - MAX_LINES} more lines: narrow with --grep / --section "
+                                     "(or --full for everything)"]
+    return "\n".join(lines)

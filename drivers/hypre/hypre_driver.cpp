@@ -5,9 +5,17 @@
 //   precond_param <Name> <value>   -> HYPRE_BoomerAMGSet<Name>   ("Name:k" for (value, k) setters)
 //   backend_param <Name> <value>   -> HYPRE_Set<Name> (global, e.g. SpGemmUseVendor)
 //   block_param <block> <Name> <value> -> HYPRE_BoomerAMGSet<Name> of that block's BoomerAMG
-// With a split (request key "split"): additive block-Jacobi preconditioner, one BoomerAMG per
+//   precond <boomeramg|mgr|fsai>   the preconditioner (precond_param: HYPRE_<BoomerAMG|MGR|FSAI>Set<Name>)
+//   mgr_level <i> <block,...>      MGR: the blocks kept as C-points at level i
+// BoomerAMG with a split (request key "split"): additive block-Jacobi preconditioner, one BoomerAMG per
 // diagonal block A_ii (built from the CSR at each setup, timed); blocks are contiguous row ranges, so
 // the block vectors are views at an offset of the Krylov vectors (no copies).
+// MGR: hypre's multigrid reduction with the split's blocks as fields (HYPRE_MGRSetCpointsByContiguousBlock);
+// a block with block_params gets a BoomerAMG: the F-solver of the level that eliminates exactly that block,
+// or the coarse solver when it is the only block left (sma/deck.py mgr_roles). Tools' defaults: Tol 0,
+// MaxIter 1 (one cycle per application), NonCpointsToFpoints 1 (only the deck's C-points are kept; 0 would
+// let classical coarsening add C-points).
+// FSAI: whole-matrix preconditioner; tools' defaults Tolerance 0, MaxIterations 1, ZeroGuess 1.
 #include <mpi.h>
 
 #include <functional>
@@ -37,7 +45,7 @@ inline std::vector<ConfigLine> read_config_lines(const std::string& path) {
     std::istringstream ss(line);
     ConfigLine c;
     ss >> c.section;
-    if (c.section == "solver") { ss >> c.value; out.push_back(c); continue; }
+    if (c.section == "solver" || c.section == "precond") { ss >> c.value; out.push_back(c); continue; }
     if (c.section == "block_param") ss >> c.block;
     ss >> c.key >> c.value;
     out.push_back(c);
@@ -291,6 +299,18 @@ struct BlockJacobi {
   }
 };
 
+// ---------------------------------------------------------------- MGR (hypre multigrid reduction)
+struct Mgr {
+  HYPRE_Solver s = nullptr;
+  std::vector<HYPRE_Solver> amg;  // per block (split order): its BoomerAMG, or nullptr
+  std::vector<std::pair<std::string, int>> role;  // per block: ("F", level) | ("coarse", nlevels) | ("", -1)
+  void destroy() {
+    if (s) { HYPRE_MGRDestroy(s); s = nullptr; }  // user sub-solvers are not destroyed by MGR
+    for (auto& a : amg)
+      if (a) { HYPRE_BoomerAMGDestroy(a); a = nullptr; }
+  }
+};
+
 struct HypreDriver {
   HYPRE_IJMatrix ijA = nullptr;
   HYPRE_IJVector ijb = nullptr, ijx = nullptr;
@@ -368,9 +388,20 @@ struct HypreDriver {
   Json run(const Request& rq, const Csr& hA, const std::vector<double>& hb) {
     double tol = std::stod(rq.need("tol"));
     auto cfg = read_config_lines(rq.need("config"));
-    std::string solver_name;
-    for (auto& c : cfg) if (c.section == "solver") solver_name = c.value;
+    std::string solver_name, precond_name = "boomeramg";
+    std::vector<std::vector<std::string>> mgr_levels;
+    for (auto& c : cfg) {
+      if (c.section == "solver") solver_name = c.value;
+      if (c.section == "precond") precond_name = c.value;
+      if (c.section == "mgr_level") {
+        size_t i = (size_t)to_int(c.key);
+        if (mgr_levels.size() <= i) mgr_levels.resize(i + 1);
+        mgr_levels[i] = split_list(c.value);
+      }
+    }
     if (solver_name.empty()) throw std::runtime_error("config has no 'solver' line");
+    if (precond_name != "boomeramg" && precond_name != "mgr" && precond_name != "fsai")
+      throw std::runtime_error("unknown hypre precond '" + precond_name + "' (boomeramg mgr fsai)");
 
     // Global (backend) settings apply to the whole library and cannot be read back: set them before
     // building solvers, and ask the dispatcher for a fresh driver afterwards (result key
@@ -389,6 +420,34 @@ struct HypreDriver {
     for (auto& c : cfg)
       if (c.section == "block_param" && !block_index.count(c.block))
         throw std::runtime_error("block_param for '" + c.block + "', which is not in the split");
+    const bool use_mgr = precond_name == "mgr", use_fsai = precond_name == "fsai";
+    if (use_mgr && (bj.split.size() < 2 || mgr_levels.empty()))
+      throw std::runtime_error("precond mgr needs a split and mgr_level lines");
+    if (use_fsai && !bj.split.empty()) throw std::runtime_error("precond fsai takes no split");
+    Mgr mgr;
+    std::vector<bool> has_block_params(bj.split.size(), false);
+    for (auto& c : cfg)
+      if (c.section == "block_param") has_block_params[block_index[c.block]] = true;
+    if (use_mgr) {  // roles of the blocks (as sma/deck.py mgr_roles)
+      mgr.role.assign(bj.split.size(), {"", -1});
+      mgr.amg.assign(bj.split.size(), nullptr);
+      std::vector<std::string> prev;
+      for (auto& b : bj.split) prev.push_back(b.name);
+      for (size_t l = 0; l < mgr_levels.size(); ++l) {
+        std::vector<std::string> elim;
+        for (auto& n : prev) {
+          if (!block_index.count(n)) throw std::runtime_error("mgr_level: unknown block '" + n + "'");
+          if (std::find(mgr_levels[l].begin(), mgr_levels[l].end(), n) == mgr_levels[l].end()) elim.push_back(n);
+        }
+        if (elim.size() == 1) mgr.role[block_index[elim[0]]] = {"F", (int)l};
+        prev = mgr_levels[l];
+      }
+      if (prev.size() == 1) mgr.role[block_index[prev[0]]] = {"coarse", (int)mgr_levels.size()};
+      for (size_t i = 0; i < bj.split.size(); ++i)
+        if (has_block_params[i] && mgr.role[i].second < 0)
+          throw std::runtime_error("block_param for '" + bj.split[i].name + "': with MGR only a block eliminated "
+                                   "alone at a level (F-solver) or left alone at the end (coarse solver) has a BoomerAMG");
+    }
 
     RunStats st;
     Measure m(rq);
@@ -396,12 +455,14 @@ struct HypreDriver {
     mem.start();
     st.mem_baseline = mem.baseline();
     std::unique_ptr<Krylov> k;
-    HYPRE_Solver amg = nullptr;
+    HYPRE_Solver amg = nullptr, fsai = nullptr;
     bool first = true;
     int nsetup = 0;  // the first m.warmup setups are warm-up ones (their solve records the residual history)
     const double bnorm = norm2(hb);
     auto release = [&] {
       if (amg) { HYPRE_BoomerAMGDestroy(amg); amg = nullptr; }
+      if (fsai) { HYPRE_FSAIDestroy(fsai); fsai = nullptr; }
+      mgr.destroy();
       bj.destroy();
       if (k) { k->destroy(); k.reset(); }
     };
@@ -414,7 +475,33 @@ struct HypreDriver {
       k = std::make_unique<Krylov>(Krylov{solver_name});
       k->create();
       double t_blocks = 0;  // extraction of the diagonal blocks is part of the setup
-      if (bj.split.empty()) {
+      if (use_mgr) {
+        check(HYPRE_MGRCreate(&mgr.s), "MGRCreate");
+        HYPRE_MGRSetTol(mgr.s, 0.0);  // one MGR cycle per application
+        HYPRE_MGRSetMaxIter(mgr.s, 1);
+        // C-points first: it also sets the number of levels, which the per-level setters read
+        const HYPRE_Int nb = (HYPRE_Int)bj.split.size(), nl = (HYPRE_Int)mgr_levels.size();
+        std::vector<HYPRE_BigInt> starts(nb);
+        for (HYPRE_Int i = 0; i < nb; ++i) starts[i] = (HYPRE_BigInt)bj.split[i].start;
+        std::vector<std::vector<HYPRE_Int>> idx(nl);
+        std::vector<HYPRE_Int> ncpt(nl);
+        std::vector<HYPRE_Int*> idxp(nl);
+        for (HYPRE_Int l = 0; l < nl; ++l) {
+          for (auto& n : mgr_levels[l]) idx[l].push_back((HYPRE_Int)block_index[n]);
+          ncpt[l] = (HYPRE_Int)idx[l].size();
+          idxp[l] = idx[l].data();
+        }
+        check(HYPRE_MGRSetCpointsByContiguousBlock(mgr.s, nb, nl, starts.data(), ncpt.data(), idxp.data()),
+              "MGRSetCpointsByContiguousBlock");
+        HYPRE_MGRSetNonCpointsToFpoints(mgr.s, 1);
+        for (HYPRE_Int i = 0; i < nb; ++i)
+          if (has_block_params[i]) new_amg(mgr.amg[i]);
+      } else if (use_fsai) {
+        check(HYPRE_FSAICreate(&fsai), "FSAICreate");
+        HYPRE_FSAISetTolerance(fsai, 0.0);  // one application per call
+        HYPRE_FSAISetMaxIterations(fsai, 1);
+        HYPRE_FSAISetZeroGuess(fsai, 1);
+      } else if (bj.split.empty()) {
         new_amg(amg);
       } else {
         double t = now();
@@ -425,14 +512,31 @@ struct HypreDriver {
       }
       for (auto& c : cfg) {
         if (c.section == "solver_param") k->set(c.key, c.value);
-        if (c.section == "precond_param") set_amg_param(amg, c.key, c.value);
-        if (c.section == "block_param") set_amg_param(bj.amg[block_index[c.block]], c.key, c.value);
+        if (c.section == "precond_param") {
+          if (use_mgr) set_param(mgr_table(), "MGR", mgr.s, c.key, c.value);
+          else if (use_fsai) set_param(fsai_table(), "FSAI", fsai, c.key, c.value);
+          else set_amg_param(amg, c.key, c.value);
+        }
+        if (c.section == "block_param") {
+          size_t bi = block_index[c.block];
+          set_amg_param(use_mgr ? mgr.amg[bi] : bj.amg[bi], c.key, c.value);
+        }
       }
+      if (use_mgr)  // the blocks' BoomerAMGs as MGR sub-solvers (after the per-level parameters)
+        for (size_t i = 0; i < mgr.amg.size(); ++i) {
+          if (!mgr.amg[i]) continue;
+          if (mgr.role[i].first == "F") check(HYPRE_MGRSetFSolverAtLevel(mgr.s, mgr.amg[i], mgr.role[i].second),
+                                              "MGRSetFSolverAtLevel");
+          else check(HYPRE_MGRSetCoarseSolver(mgr.s, HYPRE_BoomerAMGSolve, HYPRE_BoomerAMGSetup, mgr.amg[i]),
+                     "MGRSetCoarseSolver");
+        }
       if (nsetup++ < m.warmup) {  // warm-up: per-iteration norms printed (and parsed) for the residual history
         k->set("PrintLevel", "2");
         k->set("Logging", "1");
       }
-      if (bj.split.empty()) k->set_precond(amg);
+      if (use_mgr) k->set_precond(mgr.s, HYPRE_MGRSolve, HYPRE_MGRSetup);
+      else if (use_fsai) k->set_precond(fsai, HYPRE_FSAISolve, HYPRE_FSAISetup);
+      else if (bj.split.empty()) k->set_precond(amg);
       else k->set_precond((HYPRE_Solver)&bj, BlockJacobi::solve, BlockJacobi::setup);
       gpu::sync();
       double t0 = now();
@@ -465,8 +569,18 @@ struct HypreDriver {
             bs.name = bj.split[b].name;
             bs.start = bj.split[b].start;
             bs.end = bj.split[b].end;
-            bs.precond = "BoomerAMG";
-            complexities(bj.amg[b], bs);
+            if (use_mgr) {
+              const auto& r = mgr.role[b];
+              bs.precond = r.first == "F" ? "MGR F-points, level " + std::to_string(r.second)
+                                          : r.first == "coarse" ? std::string("MGR coarse grid") : std::string("MGR");
+              if (mgr.amg[b]) {
+                bs.precond = "BoomerAMG (" + bs.precond + ")";
+                complexities(mgr.amg[b], bs);
+              }
+            } else {
+              bs.precond = "BoomerAMG";
+              complexities(bj.amg[b], bs);
+            }
             st.blocks.push_back(bs);
           }
         }
@@ -482,7 +596,7 @@ struct HypreDriver {
     st.mem_peak = mem.peak();
     Json j;
     fill_result(j, rq, "hypre", HYPRE_RELEASE_VERSION, st, tol);
-    j.str("solver", solver_name).boolean("driver_restart", global_set);
+    j.str("solver", solver_name).str("precond", precond_name).boolean("driver_restart", global_set);
     return j;
   }
 };

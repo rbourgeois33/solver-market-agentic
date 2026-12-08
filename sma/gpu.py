@@ -49,9 +49,18 @@ def _f(key, value, status, source="", note="", rule=None):
     return {"key": key, "value": value, "status": status, "source": source, "note": note, "rule": rule}
 
 
+def _value_status(v, r) -> str:
+    v = v.strip() if isinstance(v, str) else v
+    for st in ("gpu", "host_only", "host_setup", "invalid"):
+        if v in r.get(st, []):
+            return st
+    return r.get("otherwise", "unknown")
+
+
 def _value_rule(key, value, r, rule) -> dict:
-    v = value.strip() if isinstance(value, str) else value
-    st = "gpu" if v in r.get("gpu", []) else "host_only" if v in r.get("host_only", []) else r.get("otherwise", "unknown")
+    """A list value (hypre MGR per-level arrays) gets the strictest status of its entries."""
+    vals = value if isinstance(value, (list, tuple)) else [value]
+    st = max((_value_status(v, r) for v in vals), key=lambda x: RANK[x]) if vals else "unknown"
     return _f(key, value, st, r.get("source", ""), r.get("note", ""), rule)
 
 
@@ -66,10 +75,24 @@ def _leaves(d: dict, path: str = ""):
 
 # ------------------------------------------------------------------ hypre
 def _hypre(deck: dict) -> list[dict]:
+    """BoomerAMG keys (top level, or each block's BoomerAMG) use `rules`; MGR / FSAI top-level keys use
+    `mgr_rules` / `fsai_rules` (MGR has keys named like BoomerAMG ones, with other meanings)."""
     R = rules()["hypre"]
     out = []
+    pc = deck.get("precond", "boomeramg")
+    if pc in ("mgr", "fsai"):
+        table = R[f"{pc}_rules"]
+        for key, value in deck["precond_params"].items():
+            name = key.split(":")[0]
+            if name in table:
+                out.append(_value_rule(f"{pc} / {key}", value, table[name], None))
+            else:
+                out.append(_f(f"{pc} / {key}", value, None))
+        for name, r in table.items():  # library defaults that matter (e.g. FSAI AlgoType on the device)
+            if "default" in r and name not in deck["precond_params"]:
+                out.append(_value_rule(f"{pc} / {name} (default)", r["default"], r, None))
     lists = [(f"blocks / {n} / ", (b or {}).get("precond_params") or {}) for n, b in deck["blocks"].items()] \
-        if deck.get("blocks") else [("", deck["precond_params"])]
+        if deck.get("blocks") else [] if pc != "boomeramg" else [("", deck["precond_params"])]
     for where, pp in lists:
         for key, value in pp.items():
             name = key.split(":")[0]  # "Name:k" setters: the rule of Name

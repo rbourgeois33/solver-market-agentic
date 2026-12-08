@@ -262,7 +262,7 @@ def main(argv=None):
     s = sub.add_parser("params", help="every parameter a library accepts (names, types, defaults, docs)")
     s.add_argument("lib", choices=LIBS)
     s.add_argument("--grep", help="regex on name or doc")
-    s.add_argument("--section", help="hypre: amg|pcg|gmres|fgmres|bicgstab; muelu: muelu|ifpack2|belos[:Solver]|"
+    s.add_argument("--section", help="hypre: amg|mgr|fsai|pcg|gmres|fgmres|lgmres|cogmres|bicgstab|backend; muelu: muelu|ifpack2|belos[:Solver]|"
                                      "amesos2|teko; petsc: substring of the help section title")
     s.add_argument("--full", action="store_true", help="full doc text")
     s.add_argument("--all", action="store_true", help="also host-only / do-not-try values and options that only "

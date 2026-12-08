@@ -1,0 +1,14 @@
+comment: >
+  Two fields numbered one after the other: hypre MGR reduces onto the second field (C-points), with a GPU
+  BoomerAMG as F-solver of the first field and as coarse solver. Set split: to the system's blocks
+  (sma brief) and mgr_levels: to the blocks kept at each level.
+lib: hypre
+solver: fgmres
+precond: mgr
+solver_params: {MaxIter: 1000, TwoNorm: 1}
+split: {b0: [0, 1000], b1: [1000, 1500]}
+mgr_levels: [[b1]]
+precond_params: {LevelFRelaxType: [2], LevelInterpType: [2], LevelRestrictType: [0], CoarseGridMethod: [0]}
+blocks:
+  b0: {precond_params: {CoarsenType: 8, InterpType: 6, RelaxType: 18}}
+  b1: {precond_params: {CoarsenType: 8, InterpType: 6, RelaxType: 18}}

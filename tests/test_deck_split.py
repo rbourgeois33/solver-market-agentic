@@ -164,3 +164,56 @@ def test_petsc_prolongator_filter_needs_cusparse():
     assert [f["status"] for f in refused(d)] == ["invalid"]  # tools' default mat_type aijkokkos
     assert refused(dict(d, backend_params={"mat_type": "aijcusparse", "vec_type": "cuda"})) == []
     assert refused(dict(d, precond_params={"pc_type": "gamg", "pc_gamg_prolongator_filter": 0})) == []
+
+
+# ---------------------------------------------------------------- hypre MGR / FSAI
+MGR = {"lib": "hypre", "solver": "fgmres", "precond": "mgr", "split": {"a": [0, 10], "b": [10, 12], "c": [12, 15]},
+       "mgr_levels": [["b", "c"], ["c"]],
+       "precond_params": {"LevelFRelaxType": [2, 2], "LevelRestrictType": [0, 0]},
+       "blocks": {"a": {"precond_params": {"RelaxType": 18}}, "c": {"precond_params": {"CoarsenType": 8}}}}
+
+
+def test_mgr_roles_and_translation():
+    d = v(MGR)
+    assert D.mgr_roles(d) == {"a": ("F", 0), "b": ("F", 1), "c": ("coarse", 2)}
+    cfg = D.to_hypre(d, 1e-8).splitlines()
+    assert cfg[:4] == ["solver fgmres", "precond mgr", "mgr_level 0 b,c", "mgr_level 1 c"]
+    assert "precond_param LevelFRelaxType 2,2" in cfg and "block_param a RelaxType 18" in cfg
+
+
+@pytest.mark.parametrize("change,msg", [
+    ({"mgr_levels": [["a", "b", "c"]]}, "eliminate at least one block"),
+    ({"mgr_levels": [["c"], ["b"]]}, "kept at the previous level"),
+    ({"precond_params": {"LevelFRelaxType": [2]}}, "per-level list"),
+    ({"mgr_levels": [["c"]]}, "neither"),  # a and b eliminated together: a's BoomerAMG has no role
+    ({"split": None}, "needs a split"),
+])
+def test_mgr_invalid(change, msg):
+    d = copy.deepcopy(MGR)
+    for k, x in change.items():
+        if x is None:
+            d.pop(k)
+            d.pop("blocks")
+        else:
+            d[k] = x
+    with pytest.raises(D.DeckError, match=msg):
+        v(d)
+
+
+def test_mgr_keys_only_for_hypre_and_mgr():
+    with pytest.raises(D.DeckError, match="hypre deck keys"):
+        v({**PETSC, "precond": "mgr"})
+    with pytest.raises(D.DeckError, match="mgr_levels: is required"):
+        v({**HYPRE, "mgr_levels": [["b"]]})
+    with pytest.raises(D.DeckError, match="takes no split"):
+        v({**HYPRE, "precond": "fsai", "blocks": None})
+
+
+def test_mgr_fsai_gpu_rules():
+    d = v({**MGR, "precond_params": {"LevelRestrictType": [0, 13]}})
+    st = {f["key"]: f["status"] for f in gpu.classify(d)}
+    assert st["mgr / LevelRestrictType"] == "invalid"
+    assert st["blocks / a / RelaxType"] == "gpu"  # block BoomerAMG: BoomerAMG rules
+    f = v({"lib": "hypre", "solver": "pcg", "precond": "fsai", "precond_params": {"AlgoType": 1}})
+    assert gpu.refused(f, setup_measured=True) and not gpu.refused(f, setup_measured=False)
+    assert not gpu.refused(v({"lib": "hypre", "solver": "pcg", "precond": "fsai"}), setup_measured=True)

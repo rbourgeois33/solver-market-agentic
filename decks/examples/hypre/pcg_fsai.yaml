@@ -1,0 +1,8 @@
+comment: >
+  hypre FSAI (factorized sparse approximate inverse) as the whole preconditioner of PCG; AlgoType 3
+  (static pattern) is set up on the GPU.
+lib: hypre
+solver: pcg
+precond: fsai
+solver_params: {MaxIter: 2000, TwoNorm: 1}
+precond_params: {AlgoType: 3, NumLevels: 2, MaxNnzRow: 8}

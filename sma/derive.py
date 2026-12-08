@@ -69,7 +69,9 @@ def infer_section(d: dict, key: str) -> str:
     if lib == "hypre":
         for e in cat["params"]:
             if e["name"] == name:
-                if e["solver"] == "amg":
+                if e["solver"] == "amg" and d.get("precond", "boomeramg") == "boomeramg":
+                    found.add("precond_params")
+                elif e["solver"] in ("mgr", "fsai") and e["solver"] == d.get("precond"):
                     found.add("precond_params")
                 elif e["solver"] == "backend":
                     found.add("backend_params")

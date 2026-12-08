@@ -20,7 +20,7 @@ than with `sed`: it edits the YAML, places a new key in its section and validate
 
 | lib | solver | solver_params | precond_params | backend_params |
 |---|---|---|---|---|
-| hypre | pcg, gmres, fgmres, lgmres, cogmres, bicgstab | `HYPRE_<Solver>Set<Name>` suffix: Tol, MaxIter, KDim, TwoNorm, RecomputeResidual... | `HYPRE_BoomerAMGSet<Name>` suffix; `"Name:k"` for indexed setters (CycleRelaxType:3, LevelRelaxWt:2); arrays as lists (`NumGridSweeps: [1, 1, 1, 1]`) | `HYPRE_Set<Name>` suffix: SpGemmUseVendor, SpMVUseVendor, SpMVAlgorithm, SpTransUseVendor, UseGpuRand, LogLevel, NumThreads (the driver restarts after a request that sets one: they are library-global) |
+| hypre | pcg, gmres, fgmres, lgmres, cogmres, bicgstab | `HYPRE_<Solver>Set<Name>` suffix: Tol, MaxIter, KDim, TwoNorm, RecomputeResidual... | `precond:` boomeramg (default) \| mgr \| fsai picks the setter family: `HYPRE_BoomerAMGSet<Name>` / `HYPRE_MGRSet<Name>` / `HYPRE_FSAISet<Name>` suffix; `"Name:k"` for indexed setters (CycleRelaxType:3, LevelRelaxWt:2); arrays as lists (`NumGridSweeps: [1, 1, 1, 1]`) | `HYPRE_Set<Name>` suffix: SpGemmUseVendor, SpMVUseVendor, SpMVAlgorithm, SpTransUseVendor, UseGpuRand, LogLevel, NumThreads (the driver restarts after a request that sets one: they are library-global) |
 | muelu | Belos name ("Pseudoblock CG", "Pseudoblock GMRES", ...) | Belos ParameterList keys | MueLu ParameterList keys, **quoted** (`"smoother: type": CHEBYSHEV`), nested dict = sublist, reals as `0.0` | none |
 | petsc | KSP type (cg, gmres, fgmres, bcgs...) | PETSc options without dash (ksp_max_it...) | PETSc options (pc_type, pc_gamg_*, mg_levels_*) | mat_type (aijkokkos, aijcusparse), vec_type |
 
@@ -36,9 +36,11 @@ Everything a deck does not set keeps the library default, except these (a deck s
 | all | the library's own tolerance (hypre `Tol`, Belos `Convergence Tolerance`, PETSc `ksp_rtol`) | the campaign `--tol` | the library stops near the target; validity is checked on the true residual anyway |
 | petsc | `pc_type` | `gamg` | PETSc's default PC (ILU) runs on the host |
 | petsc | `mat_type` | `aijkokkos` | the GPU matrix type (`aijcusparse` is the other) |
-| hypre | BoomerAMG `Tol`, `MaxIter` | 0, 1 | BoomerAMG as a preconditioner: one V-cycle per application |
+| hypre | BoomerAMG `Tol`, `MaxIter` | 0, 1 | BoomerAMG as a preconditioner: one V-cycle per application (also each block's BoomerAMG) |
+| hypre | MGR `Tol`, `MaxIter`, `NonCpointsToFpoints` | 0, 1, 1 | one MGR cycle per application; only the deck's C-points (`mgr_levels`) are kept |
+| hypre | FSAI `Tolerance`, `MaxIterations`, `ZeroGuess` | 0, 1, 1 | one FSAI application per call |
 | muelu | preconditioner side | left for the cg family, right otherwise | Belos CG needs left; GMRES / BiCGStab then monitor the unpreconditioned residual |
-| petsc | timed setup | ends with one `PCApply` | PCMG / GAMG set up their level smoothers at the first application; this puts that work in the setup time, not in the first timed solve |
+| all | timing windows | the timing contract of docs/design.md | the same for every library: nothing applied in the setup; the initial residual is inside the solve timer; what a library defers to its first application (PCMG / GAMG smoothers, Teko) shows in `t_solve_first` and is charged to `t_setup_eff` |
 
 ## Krylov and AMG families
 
@@ -50,7 +52,7 @@ A campaign allows some families (`--krylov`, `--amg`); a deck whose solver is in
 | gmres | gmres, fgmres, lgmres, cogmres | gmres, fgmres, lgmres, dgmres, pgmres, pipefgmres, gcr, pipegcr | gmres, gcrodr |
 | bicgstab | bicgstab | bcgs, ibcgs, fbcgs, fbcgsr, bcgsl, pipebcgs, tfqmr, tcqmr, cgs | bicgstab, tfqmr |
 
-AMG family: hypre = classical; MueLu = aggregation; PETSc = classical with `pc_type: hypre` or
+AMG family: hypre = classical (BoomerAMG, also inside MGR; FSAI is not an AMG and is counted with hypre); MueLu = aggregation; PETSc = classical with `pc_type: hypre` or
 `pc_gamg_type: classical` (in any block), aggregation otherwise.
 
 Every accepted name, with type, default and doc text, comes from the installed library itself:
@@ -161,6 +163,22 @@ split: {b0: [0, 1000], b1: [1000, 1500]}
 blocks:
   b0: {precond_params: {CoarsenType: 8, InterpType: 6, RelaxType: 18}}
   b1: {precond_params: {CoarsenType: 8, InterpType: 14, RelaxType: 18}}
+```
+```yaml
+# hypre: MGR (multigrid reduction) on the split's blocks. mgr_levels: the blocks kept as C-points at each level
+# (here level 0 eliminates b0 and keeps b1). precond_params: HYPRE_MGRSet<Name> keys, per-level keys as lists
+# (one entry per level). blocks.<name>: the BoomerAMG of that block, as F-solver of the level that eliminates
+# exactly that block, or as coarse solver of the block left at the end (a block may have no entry: MGR's
+# default for it). sma params hypre --section mgr
+lib: hypre
+solver: fgmres
+precond: mgr
+split: {b0: [0, 1000], b1: [1000, 1500]}
+mgr_levels: [[b1]]
+precond_params: {LevelFRelaxType: [2], LevelInterpType: [2], LevelRestrictType: [0], CoarseGridMethod: [0]}
+blocks:
+  b0: {precond_params: {CoarsenType: 8, RelaxType: 18}}
+  b1: {precond_params: {CoarsenType: 8, InterpType: 6, RelaxType: 18}}
 ```
 ```yaml
 # MueLu: Teko block preconditioner (Stratimikos ParameterList: inverse library, blocks numbered from 1

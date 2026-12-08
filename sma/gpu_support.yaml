@@ -34,6 +34,40 @@ hypre:
       otherwise: unknown
       source: "hypre manual, GPU-supported Options: 'Relaxation order can be 0, lexicographic order, or C/F for (7) and (18)'"
   exempt: ["CycleRelaxType:3"]     # k = 3: coarsest level
+  # precond: mgr, top-level precond_params (HYPRE_MGRSet<Name>). Per-level keys take a list: each entry is
+  # checked. Only the values whose device path was found in the source are listed; others are "unknown".
+  # The BoomerAMG of a block (F-solver / coarse solver) is checked with `rules` above.
+  mgr_rules:
+    LevelFRelaxType: &mgr_frelax
+      gpu: [0, 2, 7]
+      otherwise: unknown
+      source: "hypre-3.2.1 src/parcsr_ls/par_mgr_setup.c:598-609: on the device, F-relaxation type 0 (Jacobi) is switched to the GPU Jacobi 7; 2 = AMG on the F-points (BoomerAMG, GPU with the BoomerAMG rules; a block's BoomerAMG given in the deck replaces it, par_mgr_setup.c:1082-1124)"
+    RelaxType: *mgr_frelax
+    LevelInterpType: &mgr_interp
+      gpu: [0, 1, 2]
+      host_setup: [4]
+      otherwise: unknown
+      source: "hypre-3.2.1 src/parcsr_ls/par_mgr_interp.c:56-104: interp_type < 3 -> hypre_MGRBuildPDevice on the device; 4 (approximate inverse) migrates A and the CF marker to the host and builds P there"
+    InterpType: *mgr_interp
+    LevelRestrictType: &mgr_restrict
+      gpu: [0, 1, 2]
+      invalid: [13]
+      otherwise: unknown
+      source: "hypre-3.2.1 src/parcsr_ls/par_mgr_interp.c:243-320: restrict_type 0-2 -> hypre_MGRBuildPDevice on the device; 13 (CPR-like) errors 'No GPU support!' on the device"
+    RestrictType: *mgr_restrict
+  # precond: fsai (HYPRE_FSAISet<Name>)
+  fsai_rules:
+    AlgoType:
+      default: 3
+      gpu: [3]
+      host_setup: [1, 2]
+      otherwise: unknown
+      source: "hypre-3.2.1 src/parcsr_ls/par_fsai_device.c:1276-1320 hypre_FSAISetupDevice: algo_type 1 / 2 (adaptive) clone A to the host, compute G there and migrate it; 3 (static power pattern) is computed on the device. Default on the device: 3 (par_fsai.c:67-74). The apply (G and G^T matvecs) runs on the device."
+    LocalSolveType:
+      gpu: [0, 1]
+      invalid: [2]
+      otherwise: unknown
+      source: "hypre-3.2.1 src/parcsr_ls/par_fsai_device.c:917-930: 1 needs cuSOLVER / rocSOLVER (in this build), 2 needs MAGMA (not in this build: error)"
 
 petsc:
   # keys = PETSc option names without the dash, in solver_params / precond_params / backend_params.
