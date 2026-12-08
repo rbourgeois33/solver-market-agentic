@@ -12,7 +12,10 @@ spack:
   specs:
   - hypre@3.2.1 @GPU@ +mpi +gpu-aware-mpi +shared ~int64 ~fortran
   # +hypre: PCHYPRE (BoomerAMG inside PETSc, e.g. per fieldsplit block), same hypre as the hypre driver
-  - petsc@3.26.1 @GPU@ +kokkos +mpi +shared ~fortran ~examples +hypre ~hdf5
+  # -O3 like hypre and Trilinos (CMake Release): without flags, PETSc's configure picks "-g -O" (-O1) for host
+  # code (GAMG setup runs mostly on the host). With cflags/cxxflags the builtin recipe passes CFLAGS/CXXFLAGS
+  # and empty COPTFLAGS/CXXOPTFLAGS, so -O3 is the only optimisation flag.
+  - petsc@3.26.1 @GPU@ +kokkos +mpi +shared ~fortran ~examples +hypre ~hdf5 cflags="-O3" cxxflags="-O3"
   # Trilinos 17 dropped Epetra/AztecOO/ML/Ifpack/Amesos: do not name their variants (they pin @:16).
   # Teko (block preconditioners, via Stratimikos) needs Thyra + Stratimikos + Anasazi in 17.x (overlay recipe).
   # TRILINOS_GPU: with CUDA +wrapper (nvcc_wrapper; with HIP Kokkos compiles with hipcc) and +cusparse (the recipe
