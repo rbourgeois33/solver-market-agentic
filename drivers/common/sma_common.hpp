@@ -7,7 +7,7 @@
 //   stdout: "DONE <result json path>" after each request
 // Request file: "key value" lines (value = rest of the line):
 //   id, out (result json path), tol (true relative residual target), timeout (seconds, for the dispatcher),
-//   warmup (untimed setup + solve first), setup_repeats S, solve_repeats N (see measure()),
+//   warmup (untimed setup + solve first), setup_repeats S, solve_repeats N (see measure()), mem_sample_us,
 //   split (file of 'split <name> <start> <end>' lines), plus library-specific keys (config, solver,
 //   prec_side, belos_xml, muelu_xml).
 #pragma once
@@ -112,11 +112,12 @@ inline double median(std::vector<double> v) {
 }
 
 // ------------------------------------------------------------------ GPU memory sampler
-// Polls the device free/total memory every ~1 ms on a background thread: peak device memory in use
-// (all processes on this GPU; the dispatcher runs one benchmark at a time).
+// Polls the device free/total memory every period_us (request key mem_sample_us, default 1000; 0 = no
+// polling, only the values at start and stop) on a background thread: peak device memory in use (all
+// processes on this GPU; the dispatcher runs one benchmark at a time).
 class MemSampler {
  public:
-  MemSampler() { baseline_ = used(); }
+  explicit MemSampler(long period_us = 1000) : period_us_(period_us) { baseline_ = used(); }
   static size_t used() {
     size_t free_b = 0, total_b = 0;
     gpu::mem_info(&free_b, &total_b);
@@ -130,13 +131,14 @@ class MemSampler {
   void start() {
     baseline_ = used();
     peak_ = baseline_;
+    if (period_us_ <= 0) return;
     run_ = true;
     th_ = std::thread([this] {
       while (run_) {
         size_t u = used();
         size_t p = peak_.load();
         while (u > p && !peak_.compare_exchange_weak(p, u)) {}
-        std::this_thread::sleep_for(std::chrono::microseconds(1000));
+        std::this_thread::sleep_for(std::chrono::microseconds(period_us_));
       }
     });
   }
@@ -150,6 +152,7 @@ class MemSampler {
   size_t peak() const { return peak_; }
 
  private:
+  long period_us_ = 1000;
   std::atomic<bool> run_{false};
   std::atomic<size_t> peak_{0};
   size_t baseline_ = 0;
@@ -396,9 +399,18 @@ inline void fill_result(Json& j, const Request& rq, const std::string& lib, cons
   j.num("true_relres", rr).num("tol", tol);
   auto mn = [](const std::vector<double>& v) { return v.empty() ? NAN : *std::min_element(v.begin(), v.end()); };
   auto mx = [](const std::vector<double>& v) { return v.empty() ? NAN : *std::max_element(v.begin(), v.end()); };
-  j.num("t_setup_median", median(s.t_setup)).num("t_solve_median", median(s.t_solve));
+  // Timing contract (docs/design.md): the first timed solve after the (last) setup carries what the library
+  // defers to its first application (lazy smoother setup, first-apply allocations): it is reported apart
+  // (t_solve_first) and its excess over the steady solves is charged to the setup (t_setup_eff).
+  // t_solve_median / min / max are over the steady solves (2..N; all of them when N = 1).
+  std::vector<double> steady = s.t_solve.size() > 1 ? std::vector<double>(s.t_solve.begin() + 1, s.t_solve.end())
+                                                    : s.t_solve;
+  double first = s.t_solve.empty() ? NAN : s.t_solve.front();
+  double excess = s.t_solve.size() > 1 ? std::max(0.0, first - median(steady)) : 0.0;
+  j.num("t_setup_median", median(s.t_setup)).num("t_solve_median", median(steady));
+  j.num("t_solve_first", first).num("t_setup_eff", median(s.t_setup) + excess);
   j.num("t_setup_min", mn(s.t_setup)).num("t_setup_max", mx(s.t_setup));
-  j.num("t_solve_min", mn(s.t_solve)).num("t_solve_max", mx(s.t_solve));
+  j.num("t_solve_min", mn(steady)).num("t_solve_max", mx(steady));
   j.vec("t_setup", s.t_setup).vec("t_solve", s.t_solve);
   std::vector<double> its(s.iters_all.begin(), s.iters_all.end());
   j.vec("iterations_all", its);
@@ -433,13 +445,18 @@ inline void fill_result(Json& j, const Request& rq, const std::string& lib, cons
 // warmup x (setup + solve), untimed; then S timed setups (each a fresh preconditioner; all but
 // the last are released), then N timed solves from x0 = 0 reusing the last setup. The matrix is
 // never reloaded. The true relative residual is checked after every timed solve.
+// Timed windows, the same in every driver (docs/design.md, "Timing contract"):
+//   setup: from the operator on the device to a preconditioner/solver ready to apply, device fenced; nothing
+//          is applied in it (deferred work shows in the first solve, see fill_result: t_setup_eff).
+//   solve: from (b, x0 = 0) to x: the initial residual and every per-solve preparation of the library are
+//          inside; only zeroing x is outside. Device fenced at both ends.
 //   setup()   -> seconds (device synchronized); builds the preconditioner/solver state
 //   solve(i)  -> seconds (device synchronized); i < 0 for warm-up; records iterations / residual
 //   release() -> frees what setup() built; must be safe to call when nothing is built (idempotent)
 struct Measure {
-  int warmup = 1, setups = 1, solves = 10;
+  int warmup = 5, setups = 1, solves = 10;
   explicit Measure(const Request& rq)
-      : warmup(std::stoi(rq.get("warmup", "1"))), setups(std::stoi(rq.get("setup_repeats", "1"))),
+      : warmup(std::stoi(rq.get("warmup", "5"))), setups(std::stoi(rq.get("setup_repeats", "1"))),
         solves(std::stoi(rq.get("solve_repeats", "10"))) {
     if (setups < 1 || solves < 1 || warmup < 0) throw std::runtime_error("bad repeat counts");
   }

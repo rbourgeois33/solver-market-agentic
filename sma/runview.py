@@ -97,7 +97,9 @@ def show_run(cdir: Path, e: dict) -> str:
            f" (tol {_e(r.get('tol'))})"]
     ts, its = r.get("t_solve") or [], r.get("iterations_all") or []
     if ts:
-        out.append(f"t_solve ms: median {_ms(r.get('t_solve_median'))}, min {_ms(r.get('t_solve_min'))}, "
+        first = (f"first {_ms(r['t_solve_first'])} (reported apart), " if r.get("t_solve_first") is not None
+                 else "")
+        out.append(f"t_solve ms: {first}median {_ms(r.get('t_solve_median'))}, min {_ms(r.get('t_solve_min'))}, "
                    f"max {_ms(r.get('t_solve_max'))}; per solve: " + " ".join(_ms(t) for t in ts))
     if its:
         out.append("iterations per solve: " + " ".join(str(i) for i in its))
@@ -107,7 +109,9 @@ def show_run(cdir: Path, e: dict) -> str:
             per.sort()
             out.append(f"time per iteration: {1e3 * per[len(per) // 2]:.3f} ms (median)")
     if r.get("t_setup"):
-        out.append("t_setup ms: " + " ".join(_ms(t) for t in r["t_setup"]))
+        out.append("t_setup ms: " + " ".join(_ms(t) for t in r["t_setup"])
+                   + (f"; effective (+ first-solve excess) {_ms(r['t_setup_eff'])}"
+                      if r.get("t_setup_eff") is not None else ""))
     mem = r.get("gpu_mem_peak_bytes")
     if mem:
         out.append(f"GPU memory peak {mem / 2**30:.2f} GiB (delta {r.get('gpu_mem_peak_delta_bytes', 0) / 2**30:.2f} GiB)")
@@ -142,6 +146,8 @@ def compare_runs(cdir: Path, a: dict, b: dict) -> str:
                       ("t_solve median ms", lambda e, r: _ms(r.get("t_solve_median"))),
                       ("t_solve min-max ms", lambda e, r: f"{_ms(r.get('t_solve_min'))}-{_ms(r.get('t_solve_max'))}"),
                       ("t_setup median ms", lambda e, r: _ms(r.get("t_setup_median"))),
+                      ("t_setup eff ms", lambda e, r: _ms(r.get("t_setup_eff"))),
+                      ("t_solve first ms", lambda e, r: _ms(r.get("t_solve_first"))),
                       ("iterations", lambda e, r: str(r.get("iterations"))),
                       ("true relres", lambda e, r: _e(r.get("true_relres"))),
                       ("op complexity", lambda e, r: str(r.get("operator_complexity"))),

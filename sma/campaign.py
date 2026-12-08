@@ -100,7 +100,8 @@ def prompt(c: Campaign, mode: str, session: int) -> str:
     sysmeta = json.loads((Path(p["system"]) / "system.json").read_text())
     k = p["solves_per_setup"]
     objective = ("t_solve (time of one solve; setup is free)" if k == 0 else
-                 f"(t_setup + {k} t_solve) / {k}: time per solve when one setup serves {k} solves")
+                 f"(t_setup_eff + {k} t_solve) / {k}: time per solve when one setup serves {k} solves "
+                 "(t_setup_eff = setup + what the library defers to the first solve after it)")
     lim = p.get("mem_limit_bytes")
     extra = ("| `squeue --me`, `sacct` | the Slurm queue (the worker is a Slurm job) |" if mode == "slurm" else
              f"| `{gpu_smi()}` | the GPU |")
@@ -233,7 +234,7 @@ def finalize(c: Campaign, end_reason: str, sessions: list[dict], log) -> None:
         r = best["result"]
         lines += ["## Best configuration", "",
                   f"`best.yaml` (run `{best['id']}`, {best['deck']['lib']}): cost {best['cost'] * 1e3:.2f} ms, "
-                  f"{r.get('iterations')} iterations, setup {r.get('t_setup_median', 0) * 1e3:.1f} ms, "
+                  f"{r.get('iterations')} iterations, setup {r.get('t_setup_eff', r.get('t_setup_median', 0)) * 1e3:.1f} ms, "
                   f"solve {r.get('t_solve_median', 0) * 1e3:.2f} ms", "", f"> {best.get('why', '')}", ""]
     lines += ["## Files", "",
               "| what | where |", "|---|---|",

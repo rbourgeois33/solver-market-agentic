@@ -392,7 +392,7 @@ struct HypreDriver {
 
     RunStats st;
     Measure m(rq);
-    MemSampler mem;
+    MemSampler mem(std::stol(rq.get("mem_sample_us", "1000")));
     mem.start();
     st.mem_baseline = mem.baseline();
     std::unique_ptr<Krylov> k;

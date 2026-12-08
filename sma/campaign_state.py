@@ -23,7 +23,8 @@ from . import deck as deckmod
 
 DEFAULTS = {"budget": 100, "tol": 1e-8, "solves_per_setup": 0, "lib": None,
             "krylov": ",".join(deckmod.KRYLOV_FAMILIES), "amg": ",".join(deckmod.AMG_FAMILIES),
-            "mem_limit_gb": None, "setup_repeats": None, "solve_repeats": 10, "warmup": 1}
+            "mem_limit_gb": None, "setup_repeats": None, "solve_repeats": 10, "warmup": 5,
+            "mem_sample_us": 1000}
 
 
 def add_campaign_args(p) -> None:
@@ -43,7 +44,9 @@ def add_campaign_args(p) -> None:
     p.add_argument("--mem-limit-gb", type=float, help="GPU memory limit (default: the GPU capacity)")
     p.add_argument("--setup-repeats", type=int, help="timed setups per configuration (default: 1 if k = 0, else 5)")
     p.add_argument("--solve-repeats", type=int, help=f"timed solves on the last setup (default: {D['solve_repeats']})")
-    p.add_argument("--warmup", type=int, help=f"untimed setup + solve before timing (default: {D['warmup']})")
+    p.add_argument("--warmup", type=int, help=f"untimed setup + solve cycles before timing (default: {D['warmup']})")
+    p.add_argument("--mem-sample-us", type=int,
+                   help=f"GPU memory sampler period in microseconds, 0 = off (default: {D['mem_sample_us']})")
 
 
 CAMPAIGN_ARGS = ("system", *DEFAULTS)
@@ -89,6 +92,7 @@ class Campaign:
                 raise SystemExit(f"{name}: unknown {sorted(set(got) - set(ok))} (choose from {', '.join(ok)})")
         budget, tol, solves_per_setup, mem_limit_gb = v["budget"], v["tol"], v["solves_per_setup"], v["mem_limit_gb"]
         setup_repeats, solve_repeats, warmup = v["setup_repeats"], v["solve_repeats"], v["warmup"]
+        mem_sample_us = v["mem_sample_us"]
         d.mkdir(parents=True, exist_ok=True)
         (d / "runs").mkdir(exist_ok=True)
         (d / "queue").mkdir(exist_ok=True)
@@ -99,7 +103,8 @@ class Campaign:
             # measurement: warmup x (setup + solve) untimed, then setup_repeats timed setups, then
             # solve_repeats timed solves on the last setup. Setup is only repeated when it is in the cost.
             "setup_repeats": setup_repeats if setup_repeats is not None else (1 if solves_per_setup == 0 else 5),
-            "solve_repeats": solve_repeats, "warmup": warmup, "created": time.time(),
+            "solve_repeats": solve_repeats, "warmup": warmup, "mem_sample_us": mem_sample_us,
+            "created": time.time(),
         }
         (d / "campaign.json").write_text(json.dumps(params, indent=2) + "\n")
         (d / "journal.jsonl").touch()
@@ -121,8 +126,10 @@ class Campaign:
         return self.params["budget"] - self.used()
 
     def cost(self, res: dict) -> float | None:
-        """Objective (seconds per solve). k = solves per setup; k = 0 -> solve time only."""
-        ts, tv = res.get("t_setup_median"), res.get("t_solve_median")
+        """Objective (seconds per solve). k = solves per setup; k = 0 -> solve time only. The setup is the
+        effective one (t_setup_eff: setup + what the library deferred to the first solve, timing contract in
+        docs/design.md); results from drivers before it have t_setup_median only."""
+        ts, tv = res.get("t_setup_eff", res.get("t_setup_median")), res.get("t_solve_median")
         if ts is None or tv is None:
             return None
         k = self.params["solves_per_setup"]
@@ -194,7 +201,7 @@ class Campaign:
         (q / "requests").mkdir(parents=True, exist_ok=True)
         lines = {"id": rid, "out": str(rdir / "result.json"), "tol": self.params["tol"],
                  "setup_repeats": self.params["setup_repeats"], "solve_repeats": self.params["solve_repeats"],
-                 "warmup": self.params["warmup"],
+                 "warmup": self.params["warmup"], "mem_sample_us": self.params.get("mem_sample_us", 1000),
                  "timeout": int(timeout), **fields}
         tmp = q / "requests" / f".{rid}.tmp"
         tmp.write_text("".join(f"{k} {v}\n" for k, v in lines.items()))

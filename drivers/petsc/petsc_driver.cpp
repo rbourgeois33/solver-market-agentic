@@ -139,7 +139,7 @@ struct PetscDriver {
     RunStats st;
     Measure m(rq);
     std::string ksp_type, pc_type, reason_str;
-    MemSampler mem;
+    MemSampler mem(std::stol(rq.get("mem_sample_us", "1000")));
     mem.start();
     st.mem_baseline = mem.baseline();
     KSP ksp = nullptr;
@@ -191,10 +191,9 @@ struct PetscDriver {
       // sub-solvers of block PCs (fieldsplit, bjacobi, asm) are set up here, else lazily in the first KSPSolve
       ck(KSPSetUpOnBlocks(ksp), "KSPSetUpOnBlocks");
       // PCMG / GAMG set up their level smoothers (Chebyshev eigenvalue estimates, Jacobi diagonals, ...) lazily,
-      // at the first application of the preconditioner: without this, that setup work (~13 ms, up to 230 ms
-      // seen) lands in the first timed solve. One application here puts it in t_setup (x is a scratch output:
-      // every solve resets it).
-      ck(PCApply(pc, b, x), "PCApply");
+      // at the first application of the preconditioner: that work lands in the first timed solve, and the
+      // common timing contract charges it to the setup (t_setup_eff, sma_common.hpp fill_result), as for the
+      // other libraries. Nothing is applied here.
       gpu::sync();
       return now() - t0;
     };

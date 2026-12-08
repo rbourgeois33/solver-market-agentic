@@ -22,7 +22,7 @@ Budget, tolerance, solves per setup, memory limit, the library / Krylov / AMG fa
 | topic | decision |
 |---|---|
 | Objective | runtime: cost = (t_setup + k t_solve)/k; k = 0 means t_solve only. Memory is a constraint only. |
-| Validity and measurement | below, "How a configuration is measured": true relative residual recomputed on the host for every timed solve, warm-up, S timed setups, N timed solves, medians; setup repeated only when it is in the cost. |
+| Validity and measurement | below, "How a configuration is measured": true relative residual recomputed on the host for every timed solve, warm-ups, S timed setups, N timed solves, medians, the same timing windows for every library; setup repeated only when it is in the cost. |
 | Parameters | every parameter the installed library documents is accepted; catalogue from the library itself (`sma params`), enriched from the sources of the built version (`sma/srcscan.py`): allowed values of string parameters, declared keys no code reads (flagged "no effect"), keys read but not declared ("source-only"). |
 | GPU only | values that run on the host are refused before running (not charged), checked on the effective options; the coarsest-level solve is exempt; host setup steps are allowed only when the setup is not measured (k = 0). Rules and evidence in `sma/gpu_support.yaml`, unknown = allowed. Details: docs/decks.md, "GPU only". |
 | Do not try | a plain list of values refused without justification (the reasons came from our own runs; the prompt and the tools carry no results of earlier campaigns), in `gpu_support.yaml`. No anti-cheat: the agent can read other campaigns in `$SMA_WORK` (accepted). No runtime host/device-traffic check. |
@@ -85,12 +85,31 @@ Budget, tolerance, solves per setup, memory limit, the library / Krylov / AMG fa
 
 The driver keeps the matrix on the GPU across configurations. For each one:
 
-- one **warm-up** setup + solve, not timed (first-touch allocations, memory pools, eigenvalue estimates);
+- **W warm-up** cycles (setup + solve + release), not timed (default W = 5): process-wide first-call costs
+  (CUDA context, library handles, memory pools, JIT) are paid there;
 - **S timed setups**, then **N timed solves** from x0 = 0 on the last one (defaults: S = 1 when K = 0,
-  else 5; N = 10). The device is synchronized before each timer stops. The **median** is used.
-- **cost** = (t_setup + K t_solve) / K, or t_solve when K = 0.
+  else 5; N = 10). The **median** is used.
+- **cost** = (t_setup_eff + K t_solve) / K, or t_solve when K = 0.
 - **valid** = the true relative residual ‖b − Ax‖/‖b‖, recomputed on the host from the original matrix, is
-  ≤ tol for every timed solve, and the peak GPU memory (sampled every ~1 ms) is ≤ the limit.
+  ≤ tol for every timed solve, and the peak GPU memory (sampled every `mem_sample_us`, default 1 ms) is ≤ the
+  limit.
+
+### Timing contract (every driver)
+
+The comparison is only fair if the three drivers time the same work. `drivers/common/sma_common.hpp`
+(`measure()`, `fill_result()`) holds the protocol; each driver follows these windows:
+
+- **Setup**: from the operator already on the device to a preconditioner (and Krylov object) ready to
+  apply. The device is fenced before and after. Nothing is applied inside it: no library-specific "finish
+  the lazy setup" call.
+- **Solve**: from (b, x0 = 0) to x. The initial residual and every per-solve preparation the library does
+  are inside (hypre's and PETSc's Solve compute r0 internally; for MueLu, Belos `setProblem()` / `reset()`
+  are inside the timer). Only zeroing x is outside. The device is fenced before and after.
+- **Deferred setup**: libraries defer part of their setup to the first application (PETSc PCMG/GAMG
+  smoothers, Teko, first-apply allocations). The first timed solve after the setup is therefore reported
+  apart (`t_solve_first`); `t_solve_median/min/max` are over solves 2..N, and the excess
+  `max(0, t_solve_first − t_solve_median)` is charged to the setup: `t_setup_eff`. The cost uses
+  `t_setup_eff`.
 
 Every run records the node (exclusive or shared), the GPU driver, and the version and Spack hash of each
 library and of the GPU toolkit (CUDA or HIP).

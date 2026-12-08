@@ -17,8 +17,11 @@ $rhs_note- Validity: true relative residual ||b - A x|| / ||b|| <= $tol, recompu
   for every timed solve; peak GPU memory <= $mem_limit.
 - Objective (minimise): $objective
 - Allowed: library $lib; Krylov families $krylov; AMG families $amg.
-- Measurement (fixed, done by the tools): $warmup untimed warm-up(s), $setup_repeats timed setup(s), $solve_repeats timed
-  solves on the last setup; min / median / max are reported, the median is used. Configurations whose
+- Measurement (fixed, done by the tools, the same for every library): $warmup untimed warm-up cycle(s) (setup +
+  solve), $setup_repeats timed setup(s), $solve_repeats timed solves on the last setup, each from x0 = 0 with the
+  initial residual inside the timer. The first timed solve is reported apart (`t_solve_first`); its excess over
+  the others is work the library deferred from the setup and is charged to it (`t_setup_eff`). min / median /
+  max are over the other solves, the median is used. Configurations whose
   ranges overlap are a tie: do not draw conclusions from differences inside the noise.
 - GPU only: values that run on the host are refused before running (not charged), see
   `sma params LIB --gpu`. The coarsest-level solve is exempt (host direct solve or GPU smoother

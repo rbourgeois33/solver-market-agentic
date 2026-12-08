@@ -166,7 +166,7 @@ struct MueLuDriver {
 
     RunStats st;
     Measure m(rq);
-    MemSampler mem;
+    MemSampler mem(std::stol(rq.get("mem_sample_us", "1000")));
     mem.start();
     st.mem_baseline = mem.baseline();
     Belos::SolverFactory<SC, mv_t, op_t> factory;
@@ -237,15 +237,12 @@ struct MueLuDriver {
       problem = Teuchos::rcp(new Belos::LinearProblem<SC, mv_t, op_t>(A, X, B));
       if (side == "left") problem->setLeftPrec(precOp);
       else problem->setRightPrec(precOp);
-      if (!problem->setProblem()) throw std::runtime_error("Belos setProblem failed");
+      // The problem is set (r0, first preconditioner application) in the timed solve, not here.
       solver->setProblem(problem);
       return ts;
     };
     auto solve = [&](int i) {
       X->putScalar(0.0);
-      Kokkos::fence();
-      // Belos keeps the problem; after resetting X it must recompute the initial residual.
-      if (!problem->setProblem()) throw std::runtime_error("Belos setProblem failed");
       auto os = Teuchos::rcp(new std::ostringstream);
       if (i < 0) {  // warm-up (untimed; its solver is released after): status test output for the residual history
         auto p = Teuchos::rcp(new Teuchos::ParameterList(*belos_params));
@@ -257,9 +254,18 @@ struct MueLuDriver {
         p->set("Output Stream", Teuchos::rcp_static_cast<std::ostream>(os));
         solver->setParameters(p);
       }
-      if (native) solver->setProblem(problem);  // reset() is not implemented there (see the header)
-      else solver->reset(Belos::Problem);
+      Kokkos::fence();
+      // Timed window (sma_common.hpp, measure()): from (b, x0 = 0) to x. Belos keeps the problem; after
+      // resetting X, LinearProblem::setProblem() recomputes the initial residual (and, with a left
+      // preconditioner, applies it once): solve work, timed like hypre's and PETSc's Solve, which compute r0
+      // inside. reset(Belos::Problem) calls it (every Belos SolMgr); native solvers have no reset().
       double t0 = now();
+      if (native) {
+        if (!problem->setProblem()) throw std::runtime_error("Belos setProblem failed");
+        solver->setProblem(problem);
+      } else {
+        solver->reset(Belos::Problem);
+      }
       Belos::ReturnType ret = solver->solve();
       Kokkos::fence();
       double tv = now() - t0;

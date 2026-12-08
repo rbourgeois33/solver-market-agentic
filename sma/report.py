@@ -31,7 +31,7 @@ def _rows(c: Campaign):
         rows.append({"n": n, "id": e["id"], "lib": e["deck"]["lib"], "solver": e["deck"]["solver"],
                      "split": " ".join(f"{k}[{a},{b})" for k, (a, b) in sp.items()) if sp else "monolithic",
                      "valid": e["valid"], "cost": e["cost"] if e["valid"] else None,
-                     "its": r.get("iterations"), "setup": r.get("t_setup_median"),
+                     "its": r.get("iterations"), "setup": r.get("t_setup_eff", r.get("t_setup_median")),
                      "solve": r.get("t_solve_median"), "opcx": r.get("operator_complexity"),
                      "mem": r.get("gpu_mem_peak_bytes"), "relres": r.get("true_relres"),
                      "why": e.get("why", ""), "error": (r.get("error") or "").splitlines()[0][:80]
