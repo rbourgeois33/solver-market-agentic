@@ -79,6 +79,9 @@ sma campaign $SMA_WORK/campaigns/poisson64 --system $SMA_WORK/data/poisson64 --l
   all of them: `sma campaign --help`.
 - **Result**: `$SMA_WORK/campaigns/poisson64/index.md` links the best configuration (`best.yaml`), the chart,
   the ranked table and the agent's notes (`reasoning.md`).
+- **Publish** to the public dataset (Hugging Face write access): `sma dataset add-study CAMPAIGN_DIR...`
+  (one campaign per library, same matrix and GPU; `--expert DIR:RUN_ID --expert-label TEXT` for a reference
+  run), then the `sma dataset push --yes --message ...` command it prints ([docs/dataset.md](docs/dataset.md)).
 - **Stop**: Ctrl-C (the run in progress finishes and the agent writes a summary). **Resume**: run the same
   command again. On Jean Zay, note the login node (`hostname`) to reattach tmux there.
 
