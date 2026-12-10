@@ -88,6 +88,6 @@ sma campaign $SMA_WORK/campaigns/poisson64 --system $SMA_WORK/data/poisson64 --l
 |---|---|
 | [docs/usage.md](docs/usage.md) | campaign options, following and stopping, result files, running configurations by hand, limitations, troubleshooting |
 | [docs/decks.md](docs/decks.md) | configuration files ("decks"): format, block preconditioners, GPU-only rules |
-| [docs/dataset.md](docs/dataset.md) | the public dataset of matrices from applications, with their own solver as decks ([Hugging Face](https://huggingface.co/datasets/moletteremi/solver-market-agentic-database)) |
+| [docs/dataset.md](docs/dataset.md) | the public dataset: matrices from applications with their own solver as decks, published results (`sma dataset add-study`, `push`) ([Hugging Face](https://huggingface.co/datasets/moletteremi/solver-market-agentic-database)) |
 | [docs/design.md](docs/design.md) | how it works, how a configuration is measured, what the agent may do, code layout |
 | [docs/machines.md](docs/machines.md) | adding another machine |

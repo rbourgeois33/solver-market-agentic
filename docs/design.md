@@ -3,7 +3,7 @@
 ## Goal
 Given a matrix, an rhs and campaign constraints, an agent (Claude or another CLI agent) tunes Krylov + AMG
 (MueLu, BoomerAMG, GAMG) on GPU libraries built on the target machine, under a budget of N configurations,
-logging its reasoning. Matrices can come from a public dataset (Hugging Face), maintained by hand.
+logging its reasoning. Matrices can come from a public dataset (Hugging Face): matrices added by hand, results published with `sma dataset add-study` + `push`.
 
 ## Principles
 - **Tune for the hardware you run on**: libraries are built on the benchmark node, configurations are measured there.

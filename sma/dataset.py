@@ -1,11 +1,12 @@
 """The public dataset of matrices (Hugging Face): `sma dataset get NAME` downloads one matrix as a system
-directory. The dataset is maintained by hand (no publishing code here). See docs/dataset.md.
+directory. Publishing results: sma/publish.py (`sma dataset add-study`, `push`). See docs/dataset.md.
 
 Layout of the dataset repository:
   README.md                          dataset card (the matrix table)
   matrices.jsonl                     one row per matrix: name, n, nnz, origin, files, sha256, properties
   matrices/<name>/A.csr + b.vec      binary CSR (sma/csr_io.py) and right-hand side, A.mtx.gz (MatrixMarket),
-                                     info.json (provenance + analysis), optional decks (*.yaml)
+                                     info.json (provenance + analysis), expert decks (expert_<vendor>.yaml)
+  results.jsonl, matrices/<name>/results/  published campaigns (sma/publish.py)
 """
 from __future__ import annotations
 
