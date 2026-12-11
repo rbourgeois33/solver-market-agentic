@@ -8,14 +8,14 @@ campaigns. Matrices are added by hand; `sma dataset add-study` + `sma dataset pu
 
 | file | content |
 |---|---|
-| `README.md` | dataset card: what the files hold, column meanings, SQL examples (no tables: the data is in the files) |
+| `README.md` | dataset card: what the files hold, column meanings, one SQL example (no tables: the data is in the files) |
 | `matrices.jsonl` | one row per matrix: `name`, `nrows`, `nnz`, `origin` (application, version, discretization, test case), `files`, `csr_bytes`, `expert_decks` (the application's own solver as sma decks, per GPU vendor: link, `?` unknown, or why there is none), properties (symmetry, signs, bandwidth) |
 | `matrices/<name>/` | `A.csr` + `b.vec` (binary, `sma/csr_io.py`), `A.mtx.gz` (MatrixMarket), the right-hand side (`b.mtx.gz` or `ones`), `info.json` (the `matrices.jsonl` row + `system_sha256` + the analysis), `expert_<vendor>.yaml` (expert decks) |
 | `results.jsonl` | one row per charged run of every published campaign (failed runs included): timings, iterations, `true_relres` (text), `failure_reason`, the deck, links to the run file and the agent's reasoning, campaign settings, versions |
 | `matrices/<name>/results/<gpu>/<lib>/` | `runs/<run>.yaml` (run file: comment header with the result, versions and the same configuration in the library's own input form, then the sma deck, runnable as is), `expert/<run>.yaml` (the expert run), `reasoning.md` |
 
-The card has SQL examples (HF SQL console or DuckDB on `hf://datasets/...`), e.g. the fastest valid
-configuration for one matrix on one GPU.
+The card has one SQL example for the viewer's "SQL Console" (subset "results", table `results`): the valid
+configurations of one matrix on one GPU, fastest first.
 
 ## Getting a matrix
 
