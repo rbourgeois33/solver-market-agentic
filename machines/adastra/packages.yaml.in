@@ -1,6 +1,7 @@
 # Adastra (CINES) stack, MI250X or MI300A: system externals (module paths are the same on login and compute
-# nodes). `sma build` fills every @X@ from $SMA_X of machines/adastra/env.sh (spack does not expand env
-# variables in external paths): prefixes, the host CPU target (zen3 / zen4) and the GPU arch (gfx90a / gfx942).
+# nodes). `sma build` replaces each placeholder (an upper-case NAME between at signs; never write one in a comment)
+# by $SMA_NAME of machines/adastra/env.sh (spack does not expand env variables in external paths): prefixes, the
+# toolchain versions (ROCm, cray-mpich, cray-pmi, libfabric), the host CPU target and the GPU arch.
 packages:
   all:
     # Concretized on the login node (compute nodes have no internet): pin the host target of the compute nodes.
@@ -22,7 +23,7 @@ packages:
   # GPU-aware Cray MPICH: +rocm amdgpu_target=... makes spack link libmpi_gtl_hsa (MPICH_GPU_SUPPORT_ENABLED=1).
   cray-mpich:
     externals:
-    - spec: cray-mpich@9.0.1 +rocm amdgpu_target=@GPU_ARCH@
+    - spec: cray-mpich@@MPI_VERSION@ +rocm amdgpu_target=@GPU_ARCH@
       prefix: @MPI_PREFIX@
       # libmpi needs libfabric.so.1 + libpmi*: declared so spack puts their lib dirs on -L/-rpath
       # of every MPI user (an external without dependencies is a leaf).
@@ -32,14 +33,14 @@ packages:
     buildable: false
   cray-pmi:
     externals:
-    - spec: cray-pmi@6.1.16
-      prefix: /opt/cray/pe/pmi/6.1.16
+    - spec: cray-pmi@@PMI_VERSION@
+      prefix: @PMI_PREFIX@
       id: cray-pmi
     buildable: false
   libfabric:
     externals:
-    - spec: libfabric@2.2.0rc1
-      prefix: /opt/cray/libfabric/2.2.0rc1
+    - spec: libfabric@@LIBFABRIC_VERSION@
+      prefix: @LIBFABRIC_PREFIX@
       id: libfabric
     buildable: false
   cmake:
@@ -47,129 +48,129 @@ packages:
     - spec: cmake@4.4.3
       prefix: @CMAKE_PREFIX@
     buildable: false
-  # ROCm 6.4.3 (module rocm/6.4.3): every component spack may ask for, from the system install.
+  # ROCm (module rocm/$SMA_ROCM_VERSION): every component spack may ask for, from the system install.
   llvm-amdgpu:
     externals:
-    - spec: llvm-amdgpu@6.4.3
+    - spec: llvm-amdgpu@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@/llvm
     buildable: false
   hip:
     externals:
-    - spec: hip@6.4.3
+    - spec: hip@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   hsa-rocr-dev:
     externals:
-    - spec: hsa-rocr-dev@6.4.3
+    - spec: hsa-rocr-dev@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   comgr:
     externals:
-    - spec: comgr@6.4.3
+    - spec: comgr@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   rocm-core:
     externals:
-    - spec: rocm-core@6.4.3
+    - spec: rocm-core@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   rocminfo:
     externals:
-    - spec: rocminfo@6.4.3
+    - spec: rocminfo@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   rocm-cmake:
     externals:
-    - spec: rocm-cmake@6.4.3
+    - spec: rocm-cmake@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   rocm-device-libs:
     externals:
-    - spec: rocm-device-libs@6.4.3
+    - spec: rocm-device-libs@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   rocprim:
     externals:
-    - spec: rocprim@6.4.3
+    - spec: rocprim@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   rocthrust:
     externals:
-    - spec: rocthrust@6.4.3
+    - spec: rocthrust@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   hipcub:
     externals:
-    - spec: hipcub@6.4.3
+    - spec: hipcub@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   rocrand:
     externals:
-    - spec: rocrand@6.4.3
+    - spec: rocrand@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   hiprand:
     externals:
-    - spec: hiprand@6.4.3
+    - spec: hiprand@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   rocsparse:
     externals:
-    - spec: rocsparse@6.4.3
+    - spec: rocsparse@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   hipsparse:
     externals:
-    - spec: hipsparse@6.4.3
+    - spec: hipsparse@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   rocblas:
     externals:
-    - spec: rocblas@6.4.3
+    - spec: rocblas@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   hipblas:
     externals:
-    - spec: hipblas@6.4.3
+    - spec: hipblas@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   hipblas-common:
     externals:
-    - spec: hipblas-common@6.4.3
+    - spec: hipblas-common@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   hipblaslt:
     externals:
-    - spec: hipblaslt@6.4.3
+    - spec: hipblaslt@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   rocsolver:
     externals:
-    - spec: rocsolver@6.4.3
+    - spec: rocsolver@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   hipsolver:
     externals:
-    - spec: hipsolver@6.4.3
+    - spec: hipsolver@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   roctracer-dev-api:
     externals:
-    - spec: roctracer-dev-api@6.4.3
+    - spec: roctracer-dev-api@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   rocprofiler-register:
     externals:
-    - spec: rocprofiler-register@6.4.3
+    - spec: rocprofiler-register@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   rocm-smi-lib:
     externals:
-    - spec: rocm-smi-lib@6.4.3
+    - spec: rocm-smi-lib@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
   hsakmt-roct:
     externals:
-    - spec: hsakmt-roct@6.4.3
+    - spec: hsakmt-roct@@ROCM_VERSION@
       prefix: @ROCM_PREFIX@
     buildable: false
