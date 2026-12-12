@@ -539,8 +539,37 @@ def plan_push(ds: Path, remote: dict[str, dict], extra_delete: list[str]) -> tup
     return up, sorted(set(dele))
 
 
+def upload(repo: str, ds: Path, up: list[str], dele: list[str], msg: str, retries: int = 1) -> int:
+    """One Hugging Face commit: upload the files `up` of the local copy `ds` and delete the remote files `dele`
+    (exact paths, used as patterns). Through huggingface_hub's Python API (HfApi.upload_folder, allow_patterns /
+    delete_patterns): the `hf upload` command line changed its --include syntax in huggingface_hub 1.x (one pattern
+    per flag; the 0.x CLI took a list and keeps only the last flag), the API did not. Runs in $SMA_HF_SETUP's
+    environment, like the hf CLI (sma.dataset.hf)."""
+    import subprocess
+    import tempfile
+    spec = {"repo": repo, "folder": str(ds), "allow": up or ["__nothing__"], "delete": dele or None, "msg": msg}
+    code = ("import json, sys\n"
+            "from huggingface_hub import HfApi\n"
+            "s = json.load(open(sys.argv[1]))\n"
+            "HfApi().upload_folder(repo_id=s['repo'], repo_type='dataset', folder_path=s['folder'], path_in_repo='.',\n"
+            "                      allow_patterns=s['allow'], delete_patterns=s['delete'], commit_message=s['msg'])\n")
+    with tempfile.TemporaryDirectory() as td:
+        (Path(td) / "spec.json").write_text(json.dumps(spec))
+        (Path(td) / "upload.py").write_text(code)
+        setup = os.environ.get("SMA_HF_SETUP", "")
+        hf_home = os.environ.get("HF_HOME") or str(Path.home() / ".cache" / "huggingface")
+        cmd = (f"{setup + '; ' if setup else ''}export HF_HOME={shlex.quote(hf_home)}; "
+               f"python3 {shlex.quote(td)}/upload.py {shlex.quote(td)}/spec.json")
+        for attempt in range(1, retries + 1):
+            rc = subprocess.run(["bash", "-lc", cmd]).returncode
+            if rc == 0 or attempt == retries:
+                return rc
+            print(f"upload failed (attempt {attempt}/{retries}, rc={rc}): retrying in 60 s")
+            time.sleep(60)
+    return rc
+
+
 def push(ds: Path, repo: str, message: str | None, yes: bool, extra_delete: list[str]) -> int:
-    from .dataset import hf
     if not (ds / "results.jsonl").exists():
         raise SystemExit(f"{ds}: no local copy of the dataset (run sma dataset add-study first)")
     up, dele = plan_push(ds, remote_tree(repo), extra_delete)
@@ -566,10 +595,6 @@ def push(ds: Path, repo: str, message: str | None, yes: bool, extra_delete: list
             print("not pushed")
             return 1
     msg = message or "Update results"
-    args = [f"upload {repo} {ds} . --repo-type dataset", f"--commit-message {shlex.quote(msg)}"]
-    args.append("--include " + " ".join(map(shlex.quote, up)) if up else "--include __nothing__")
-    if dele:
-        args.append("--delete " + " ".join(map(shlex.quote, dele)))
-    rc = hf(" ".join(args), retries=2)
-    print("pushed" if rc == 0 else f"push failed (hf exit code {rc}): nothing or part was committed; run it again")
+    rc = upload(repo, ds, up, dele, msg, retries=2)
+    print("pushed" if rc == 0 else f"push failed (exit code {rc}): nothing or part was committed; run it again")
     return rc
