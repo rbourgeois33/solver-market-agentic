@@ -41,6 +41,9 @@ export SPACK_DISABLE_LOCAL_CONFIG=1
 [ -f $SMA_WORK/spack/share/spack/setup-env.sh ] && . $SMA_WORK/spack/share/spack/setup-env.sh
 # Hugging Face CLI (`hf`, for sma dataset get): this python module has huggingface_hub.
 export SMA_HF_SETUP="module load python/3.12.1"
+# Transfer cache of hf (xet chunks, hundreds of MB): not under HOME, which is small and often full here too
+# (a full HOME fails transfers with "MerkleDB Shard error: File I/O error").
+export HF_XET_CACHE=$SMA_WORK/hf-xet-cache
 # Test-only Python packages (pytest), installed with: pip install --target $SMA_WORK/pylib pytest
 export PYTHONPATH=$SMA_WORK/pylib${PYTHONPATH:+:$PYTHONPATH}
 unset cpu arch target cores constraint node_cores gtl_dir gtl_libs

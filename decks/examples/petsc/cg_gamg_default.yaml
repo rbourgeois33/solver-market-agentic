@@ -1,4 +1,4 @@
-comment: KSP CG + GAMG, GAMG defaults, Kokkos (cuSPARSE-backed) matrices on the GPU.
+comment: KSP CG + GAMG, GAMG defaults, Kokkos matrices on the GPU (cuSPARSE / rocSPARSE through Kokkos Kernels).
 lib: petsc
 solver: cg
 solver_params: {ksp_max_it: 1000, ksp_norm_type: unpreconditioned}
