@@ -4,7 +4,9 @@
 #   export SMA_WORK=/lus/work/...     # required: one directory per GPU type (each has its own build)
 #   export SBATCH_ACCOUNT=<project>   # Adastra hours are per project and partition
 # Toolchain: PrgEnv-gnu + gcc 14 (gcc-native/14), ROCm 6.4.3 (CINES default with cpe/25.09; ROCm >= 7 is
-# not compatible with the deployed cray-mpich), GPU-aware cray-mpich 9.0.1.
+# not compatible with the deployed cray-mpich), GPU-aware cray-mpich 9.0.1. Not cpe/26.03 (ROCm 7.2.4) yet:
+# Trilinos 17 needs C++20, which spack refuses with ROCm 7 before 7.13 (clang HIP bug llvm/llvm-project#184856),
+# and its cray-mpich 9.1.0 GTL needs ROCm 7 (libamdhip64.so.7).
 case ${SMA_ADASTRA_GPU:-} in
   mi250) cpu=trento; arch=gfx90a; target=zen3; cores=8;  constraint=MI250; node_cores=64 ;;
   mi300) cpu=genoa;  arch=gfx942; target=zen4; cores=24; constraint=MI300; node_cores=96 ;;  # discrete mode

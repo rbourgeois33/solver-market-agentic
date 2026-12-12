@@ -1,6 +1,7 @@
 # Adastra (CINES) stack, MI250X or MI300A: system externals (module paths are the same on login and compute
-# nodes). `sma build` fills every @X@ from $SMA_X of machines/adastra/env.sh (spack does not expand env
-# variables in external paths): prefixes, the host CPU target (zen3 / zen4) and the GPU arch (gfx90a / gfx942).
+# nodes). `sma build` replaces each placeholder (an upper-case NAME between at signs; never write one in a comment)
+# by $SMA_NAME of machines/adastra/env.sh (spack does not expand env variables in external paths): prefixes, the
+# host CPU target (zen3 / zen4) and the GPU arch (gfx90a / gfx942).
 packages:
   all:
     # Concretized on the login node (compute nodes have no internet): pin the host target of the compute nodes.
