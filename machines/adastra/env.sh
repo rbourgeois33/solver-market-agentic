@@ -3,8 +3,8 @@
 #   export SMA_ADASTRA_GPU=mi250      # or mi300 (1 GCD of an MI250X / 1 APU of an MI300A = 1 sma GPU)
 #   export SMA_WORK=/lus/work/...     # required: one directory per GPU type (each has its own build)
 #   export SBATCH_ACCOUNT=<project>   # Adastra hours are per project and partition
-# Toolchain: cpe/26.03 (CINES default since 2026-12-10), PrgEnv-gnu + gcc 14 (gcc-native/14), ROCm 7.2.4,
-# GPU-aware cray-mpich 9.1.0. (ROCm >= 7 was not compatible with the cray-mpich of cpe/25.09.)
+# Toolchain: PrgEnv-gnu + gcc 14 (gcc-native/14), ROCm 6.4.3 (CINES default with cpe/25.09; ROCm >= 7 is
+# not compatible with the deployed cray-mpich), GPU-aware cray-mpich 9.0.1.
 case ${SMA_ADASTRA_GPU:-} in
   mi250) cpu=trento; arch=gfx90a; target=zen3; cores=8;  constraint=MI250; node_cores=64 ;;
   mi300) cpu=genoa;  arch=gfx942; target=zen4; cores=24; constraint=MI300; node_cores=96 ;;  # discrete mode
@@ -12,8 +12,8 @@ case ${SMA_ADASTRA_GPU:-} in
 esac
 [ -n "${SMA_WORK:-}" ] || { echo "machines/adastra/env.sh: export SMA_WORK=<a directory on /lus/work> first" >&2; return 1; }
 module purge
-module load cpe/26.03 PrgEnv-gnu gcc-native/14 craype-x86-$cpu craype-accel-amd-$arch rocm/7.2.4 \
-  cray-mpich/9.1.0 python/3.12.1 cmake/4.4.3   # cmake after python: python/3.12.1 ships its own cmake
+module load cpe/25.09 PrgEnv-gnu gcc-native/14 craype-x86-$cpu craype-accel-amd-$arch rocm/6.4.3 \
+  cray-mpich/9.0.1 python/3.12.1 cmake/4.4.3   # cmake after python: python/3.12.1 ships its own cmake
 export SMA_MACHINE=adastra
 export SMA_GPU_BACKEND=hip
 export SMA_GPU_ARCH=$arch
@@ -35,11 +35,6 @@ export SMA_GCC_PREFIX=$GCC_PREFIX
 export SMA_ROCM_PREFIX=$ROCM_PATH
 export SMA_MPI_PREFIX=$CRAY_MPICH_DIR
 export SMA_CMAKE_PREFIX=$CMAKE_ROOT
-# Versions of the externals (spack specs), those of cpe/26.03 (/opt/cray/pe/cpe/26.03/modulerc.lua).
-export SMA_ROCM_VERSION=$(cat $ROCM_PATH/.info/version)
-export SMA_MPI_VERSION=$CRAY_MPICH_VERSION
-export SMA_PMI_VERSION=6.1.17 SMA_PMI_PREFIX=/opt/cray/pe/pmi/6.1.17
-export SMA_LIBFABRIC_VERSION=2.3.1 SMA_LIBFABRIC_PREFIX=/opt/cray/libfabric/2.3.1
 export SPACK_USER_CONFIG_PATH=$SMA_WORK/spack-user
 export SPACK_USER_CACHE_PATH=$SMA_WORK/spack-user/cache
 export SPACK_DISABLE_LOCAL_CONFIG=1
