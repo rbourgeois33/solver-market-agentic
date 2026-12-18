@@ -1,14 +1,17 @@
 """sma campaign: run an agent on a tuning campaign until it is done.
 
     sma campaign DIR --system SYSDIR --lib LIB [--budget N --tol T --solves-per-setup K ...]
-                     [--agent claude|cmd:TEMPLATE] [--model M] [--effort E] [--mode slurm|local] [--no-exclusive]
+                     [--agent claude|codex|cmd:TEMPLATE] [--model M] [--effort E] [--mode slurm|local] [--no-exclusive]
 
 1. Creates the campaign, or resumes it if DIR/campaign.json exists: the campaign parameters are then
    those of campaign.json, except --budget, which may be changed (e.g. raised to continue).
-2. Writes the agent's prompt (prompts/agent.md, filled in) and its permissions
-   (DIR/.claude/settings.json: sma, read-only commands, Slurm queries (cluster) or nvidia-smi / rocm-smi
-   (local), reading the campaign / repo docs / installed libraries and sources, writing only in DIR,
-   web access to the libraries' documentation sites).
+2. Writes the agent's prompt (prompts/agent.md, filled in) and its permissions. Claude: DIR/.claude/settings.json
+   (sma, read-only commands, Slurm queries (cluster) or nvidia-smi / rocm-smi (local), reading the campaign /
+   repo docs / installed libraries and sources, writing only in DIR, never in the record). Codex: a CODEX_HOME
+   of its own, $SMA_WORK/codex-home/<campaign>-<hash> (config.toml: sandbox workspace-write = writes only in DIR,
+   no network, no web search; rules/sma.rules: sma and the Slurm / GPU queries run outside the sandbox, the
+   people-only sma subcommands are forbidden; auth.json linked to the user's). Codex cannot protect the record
+   inside DIR from the agent's own shell (warned at start).
 3. Runs agent sessions until: DONE file written, budget exhausted (+ final summary), 2 consecutive
    sessions without a new run, or --max-sessions. Transcripts: DIR/transcripts/session-NN.*
 4. GPU worker on demand: started when a request is pending and no worker is alive; it exits after
@@ -19,12 +22,14 @@
    (journaled, not charged) and the summary; 3rd = exit now. A resume journals any run left behind.
 5. Final outputs: report.png / report.md, best.yaml, index.md (links to everything).
 
-Agents: "claude" (Claude Code CLI, `claude -p`), or "cmd:TEMPLATE" for any other CLI agent, with
-{prompt_file}, {workdir}, {model}, {effort} substituted (run through bash, in DIR).
+Agents: "claude" (Claude Code CLI, `claude -p`), "codex" (OpenAI Codex CLI, `codex exec`; written from Codex's
+sources and docs, not yet run), or "cmd:TEMPLATE" for any other CLI agent, with {prompt_file}, {workdir},
+{model}, {effort} substituted (run through bash, in DIR).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -37,6 +42,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import REPO_DIR, HelpFormatter, gpu_backend, slurm, sma_work
@@ -96,6 +102,65 @@ def settings(cdir: Path, system: Path, mode: str) -> dict:
     return {"permissions": {"allow": allow, "deny": deny, "defaultMode": "dontAsk"}, "autoMemoryEnabled": False}
 
 
+# Codex (https://github.com/openai/codex): every shell command of the agent runs in Codex's sandbox (bubblewrap on
+# Linux); "workspace-write" = writable only in the working directory (DIR) and /tmp, no network. Its sandbox has
+# no read-only sub-path, so the record inside DIR is NOT protected from the agent's shell (warned at start). Rules
+# (Starlark prefix_rule, codex-rs/execpolicy): "allow" runs a command OUTSIDE the sandbox without asking when
+# every segment of it (`a && b | c`) is allowed (codex-rs/core/src/exec_policy.rs), "forbidden" refuses it; the
+# strictest matching rule wins. auth.json may be a symlink: Codex writes a refreshed login through it
+# (codex-rs/login/src/auth/storage_file.rs, resolve_auth_file).
+CODEX_CONFIG = """\
+# Written by sma campaign before each session: edits are lost.
+approval_policy = "never"
+cli_auth_credentials_store = "file"
+sandbox_mode = "workspace-write"
+web_search = "disabled"
+
+[sandbox_workspace_write]
+network_access = false
+"""
+
+
+def codex_home(cdir: Path) -> Path:
+    """CODEX_HOME of a campaign: outside DIR, so the sandboxed agent cannot change its own rules."""
+    h = hashlib.sha256(str(cdir).encode()).hexdigest()[:8]
+    return sma_work() / "codex-home" / f"{cdir.name}-{h}"
+
+
+def user_codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def codex_rules(mode: str) -> str:
+    q = lambda xs: "[" + ", ".join(json.dumps(x) for x in xs) + "]"
+    lines = ["# Written by sma campaign before each session: edits are lost.",
+             "# sma runs outside the sandbox: it writes the record, starts no job, and `sma shell` uses its own",
+             "# bubblewrap (which cannot nest inside Codex's).",
+             'prefix_rule(pattern = ["sma"], decision = "allow")',
+             '# so that `cd DIR && sma ...` is still all allowed (cd changes nothing)',
+             'prefix_rule(pattern = ["cd"], decision = "allow")']
+    lines += [f'prefix_rule(pattern = {q(["sma", *c.split()])}, decision = "forbidden", '
+              'justification = "only the user runs this")' for c in AGENT_FORBIDDEN]
+    tools = ["squeue", "sacct"] if mode == "slurm" else [gpu_smi()]  # network (Slurm) or GPU devices
+    lines += [f'prefix_rule(pattern = {q([t])}, decision = "allow")' for t in tools]
+    return "\n".join(lines) + "\n"
+
+
+def write_codex_home(cdir: Path, mode: str) -> Path:
+    """The campaign's CODEX_HOME: config.toml, rules/sma.rules, and auth.json linked to the user's login (an
+    empty home otherwise: no user config, memories, MCP servers or AGENTS.md)."""
+    home = codex_home(cdir)
+    (home / "rules").mkdir(parents=True, exist_ok=True)
+    (home / "config.toml").write_text(CODEX_CONFIG)
+    (home / "rules" / "sma.rules").write_text(codex_rules(mode))
+    auth, link = user_codex_home() / "auth.json", home / "auth.json"
+    if auth.resolve() != link.resolve() or not link.is_symlink():
+        link.unlink(missing_ok=True)
+        if auth.exists():
+            link.symlink_to(auth)
+    return home
+
+
 # ------------------------------------------------------------------ prompt
 def prompt(c: Campaign, mode: str, session: int, session_runs: int = SESSION_RUNS) -> str:
     p = c.params
@@ -142,15 +207,23 @@ def agent_cmd(agent: str, model: str | None, prompt_file: Path, settings_file: P
                "--tools", "Bash,Read,Write,Edit,Glob,Grep", "--disable-slash-commands",
                "--output-format", "stream-json", "--verbose"]
         return cmd + (["--model", model] if model else []) + (["--effort", effort] if effort else [])
+    if agent == "codex":  # no --add-dir: in Codex it adds WRITABLE roots (the sandbox reads everything)
+        cmd = ["codex", "exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
+               "-C", str(cdir)]
+        cmd += (["--model", model] if model else []) + (["--effort", effort] if effort else [])
+        return cmd + [prompt_file.read_text()]
     if agent.startswith("cmd:"):
         tpl = agent[4:].format(prompt_file=shlex.quote(str(prompt_file)), workdir=shlex.quote(str(cdir)),
                                model=shlex.quote(model or ""), effort=shlex.quote(effort or ""))
         return ["bash", "-c", tpl]
-    raise SystemExit(f"unknown agent {agent!r} (claude | cmd:TEMPLATE)")
+    raise SystemExit(f"unknown agent {agent!r} (claude | codex | cmd:TEMPLATE)")
 
 
-NOT_LOGGED_IN = "Claude Code is not logged in on this node: run `claude`, then `/login` (check: `claude auth status`)"
-AUTH_ERROR = re.compile(r"log ?in|auth|credential|api key|token", re.I)
+NOT_LOGGED_IN = {
+    "claude": "Claude Code is not logged in on this node: run `claude`, then `/login` (check: `claude auth status`)",
+    "codex": "Codex is not logged in on this node: run `codex login --device-auth` (or `codex login --with-api-key`, "
+             "or set CODEX_API_KEY); check: `codex login status`"}
+AUTH_ERROR = re.compile(r"log ?in|logged in|auth|credential|api key|token", re.I)
 
 
 def check_claude() -> None:
@@ -164,11 +237,66 @@ def check_claude() -> None:
         print(f"WARNING: could not read `claude auth status` ({e!r}); starting anyway", flush=True)
         return
     if not logged_in:
-        raise SystemExit(NOT_LOGGED_IN)
+        raise SystemExit(NOT_LOGGED_IN["claude"])
 
 
-def session_error(transcript: Path) -> str | None:
-    """The error a Claude Code session ended with (its `result` line has is_error), else None."""
+def check_codex(home: Path) -> None:
+    """Before the first session: Codex is installed and logged in (`codex login status` with the campaign's
+    CODEX_HOME, whose auth.json is the user's; exit 0 = logged in). CODEX_API_KEY needs no login."""
+    if not shutil.which("codex"):
+        raise SystemExit("codex (Codex CLI) not found in PATH: install it (README, Requirements)")
+    if os.environ.get("CODEX_API_KEY"):
+        return
+    if not (home / "auth.json").exists():
+        raise SystemExit(f"no Codex login file {user_codex_home() / 'auth.json'}: log in with file storage "
+                         "(`cli_auth_credentials_store = \"file\"`, Codex's default; "
+                         "a keyring login is not visible to sma), or set CODEX_API_KEY. " + NOT_LOGGED_IN["codex"])
+    try:
+        rc = subprocess.run(["codex", "login", "status"], capture_output=True, text=True, timeout=60,
+                            env=dict(os.environ, CODEX_HOME=str(home))).returncode
+    except subprocess.TimeoutExpired as e:
+        print(f"WARNING: could not read `codex login status` ({e!r}); starting anyway", flush=True)
+        return
+    if rc != 0:
+        raise SystemExit(NOT_LOGGED_IN["codex"])
+
+
+def _events(transcript: Path) -> list[dict]:
+    try:
+        lines = transcript.read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            out.append(d)
+    return out
+
+
+def codex_error(transcript: Path) -> str | None:
+    """The error a Codex session ended with: the last `turn.failed` / `error` event of `codex exec --json`
+    (codex-rs/exec/src/exec_events.rs) with no completed turn after it, else None."""
+    err = None
+    for d in _events(transcript):
+        if d.get("type") == "turn.failed":
+            err = str((d.get("error") or {}).get("message") or "error")
+        elif d.get("type") == "error":
+            err = str(d.get("message") or "error")
+        elif d.get("type") == "turn.completed":
+            err = None
+    return err
+
+
+def session_error(transcript: Path, agent: str = "claude") -> str | None:
+    """The error a session ended with, else None. Claude Code: its `result` line has is_error."""
+    if agent == "codex":
+        return codex_error(transcript)
+    if agent != "claude":
+        return None
     try:
         lines = transcript.read_text(errors="replace").splitlines()
     except OSError:
@@ -183,8 +311,35 @@ def session_error(transcript: Path) -> str | None:
     return None
 
 
-def usage_limit_reset(transcript: Path) -> float | None:
+# Codex's message (codex-rs/protocol/src/error.rs, UsageLimitReachedError): "You've hit your usage limit. ...
+# try again at 3:04 PM." (local time, today) or "... try again at Dec 19th, 2026 3:04 PM.", else "try again later."
+CODEX_USAGE_LIMIT = re.compile(r"hit your usage limit", re.I)
+CODEX_RETRY_AT = re.compile(r"try again at ((?:[A-Z][a-z]{2} \d{1,2}(?:st|nd|rd|th), \d{4} )?\d{1,2}:\d{2} [AP]M)")
+
+
+def codex_reset(message: str, now: datetime | None = None) -> float:
+    """The reset time (epoch seconds) of a Codex usage-limit message; in an hour when it gives none."""
+    now = now or datetime.now()
+    m = CODEX_RETRY_AT.search(message)
+    if m:
+        txt = re.sub(r"(\d)(st|nd|rd|th),", r"\1,", m.group(1))
+        try:
+            if "," in txt:
+                return datetime.strptime(txt, "%b %d, %Y %I:%M %p").timestamp()
+            t = datetime.combine(now.date(), datetime.strptime(txt, "%I:%M %p").time())
+            return (t + timedelta(days=1) if t < now - timedelta(minutes=5) else t).timestamp()
+        except ValueError:
+            pass
+    return now.timestamp() + 3600
+
+
+def usage_limit_reset(transcript: Path, agent: str = "claude") -> float | None:
     """When the session ended on the plan's usage limit: the reset time (epoch seconds), else None."""
+    if agent == "codex":
+        err = codex_error(transcript)
+        return codex_reset(err) if err and CODEX_USAGE_LIMIT.search(err) else None
+    if agent != "claude":
+        return None
     try:
         lines = transcript.read_text(errors="replace").splitlines()
     except OSError:
@@ -348,7 +503,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="sma campaign", description=__doc__, formatter_class=HelpFormatter)
     ap.add_argument("dir", help="campaign directory (created, or resumed if it holds campaign.json)")
     add_campaign_args(ap)
-    ap.add_argument("--agent", default="claude", help="claude (Claude Code CLI) | cmd:TEMPLATE")
+    ap.add_argument("--agent", default="claude", help="claude (Claude Code CLI) | codex (OpenAI Codex CLI) | cmd:TEMPLATE")
     ap.add_argument("--model", default=None, help="model passed to the agent (default: the agent's default)")
     ap.add_argument("--effort", default=None, choices=["low", "medium", "high", "xhigh", "max"],
                     help="reasoning effort passed to the agent (default: the agent's default)")
@@ -394,8 +549,12 @@ def main(argv=None) -> int:
     if a.no_agent:
         print(f"campaign ready: {cdir} (budget {c.params['budget']}, used {c.used()})")
         return 0
+    if a.agent not in ("claude", "codex") and not a.agent.startswith("cmd:"):
+        raise SystemExit(f"unknown agent {a.agent!r} (claude | codex | cmd:TEMPLATE)")
     if a.agent == "claude":
         check_claude()
+    elif a.agent == "codex":
+        check_codex(write_codex_home(cdir, a.mode))
     if a.note is not None:
         (cdir / "note.md").write_text(a.note.strip() + "\n")
     system = Path(c.params["system"])
@@ -437,11 +596,13 @@ def main(argv=None) -> int:
         before = c.used()
         s = {"n": n, "start": time.time()}
         senv = dict(env, SMA_SESSION=str(n), SMA_SESSION_CAP=str(max(0, a.session_runs)))
+        if a.agent == "codex":  # rewritten every session: config and rules as sma wrote them
+            senv["CODEX_HOME"] = str(write_codex_home(cdir, a.mode))
         with open(tdir / f"session-{n:02d}.jsonl", "w") as out, open(tdir / f"session-{n:02d}.err", "w") as err:
             p = subprocess.Popen(agent_cmd(a.agent, a.model, pfile, sfile, cdir, add_dirs(cdir, system), a.effort), cwd=cdir,
                                  env=senv, stdout=out, stderr=err, stdin=subprocess.DEVNULL, start_new_session=True)
-            if a.agent == "claude":  # the status reads Claude Code's transcript
-                status.start_session(n, tdir / f"session-{n:02d}.jsonl")
+            if a.agent in ("claude", "codex"):  # the status reads the agent's transcript
+                status.start_session(n, tdir / f"session-{n:02d}.jsonl", a.agent)
             try:
                 while p.poll() is None:
                     if stopper.level >= kill_level or (deadline and time.time() > deadline):
@@ -513,7 +674,11 @@ def main(argv=None) -> int:
     status.start()
     log(f"campaign {cdir}: agent {a.agent} model {a.model} effort {a.effort} mode {a.mode} budget {c.params['budget']}, "
         f"used {c.used()}")
-    if a.agent != "claude":
+    if a.agent == "codex":
+        log("WARNING: Codex's sandbox confines the agent's writes to the campaign directory but cannot make the record "
+            "inside it read-only: the agent's own shell could edit journal.jsonl, runs/ or queue/ (sma's writes are "
+            f"not affected). Codex config: {codex_home(cdir)}")
+    elif a.agent != "claude":
         log("WARNING: the agent's permissions (.claude/settings.json: read-only record, allowed commands) are "
             "Claude Code settings; a cmd: agent runs with your full user rights and could edit the record")
     interrupted = False
@@ -535,7 +700,7 @@ def main(argv=None) -> int:
             s["summary_only"] = summary_only
             next_n = n + 1
             sessions.append(s)
-            reset = usage_limit_reset(tdir / f"session-{n:02d}.jsonl") if a.agent == "claude" else None
+            reset = usage_limit_reset(tdir / f"session-{n:02d}.jsonl", a.agent)
             capped = a.session_runs > 0 and s["session_runs"] >= a.session_runs
             s["reason"] = ("usage limit" if reset else f"session cap ({a.session_runs} runs)" if capped
                            else "agent exited")
@@ -543,11 +708,11 @@ def main(argv=None) -> int:
             log(f"session {n} end: rc {s['rc']}, {s['new_runs']} new runs, used {c.used()}/{c.params['budget']}")
             if stopper.level:
                 break
-            err = session_error(tdir / f"session-{n:02d}.jsonl") if a.agent == "claude" else None
+            err = session_error(tdir / f"session-{n:02d}.jsonl", a.agent)
             if err and not reset:
                 log(f"agent error: {err}")
                 if AUTH_ERROR.search(err):
-                    end_reason = f"agent not logged in or not authorized ({err}): {NOT_LOGGED_IN}"
+                    end_reason = f"agent not logged in or not authorized ({err}): {NOT_LOGGED_IN[a.agent]}"
                     break
             if summary_only:
                 end_reason = "budget exhausted"

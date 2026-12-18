@@ -8,7 +8,8 @@ is doing now, refreshed twice a second:
                          -> d05.yaml: valid, 12.31 ms, 25 iterations, relres 8.2e-09
     [14:06:23]   12s  thinking  | session 1, runs 6/100, best 12.31 ms          <- live, rewritten in place
 
-Sources, all read-only: the agent's transcript (Claude Code stream-json, transcripts/session-NN.jsonl) and the
+Sources, all read-only: the agent's transcript (transcripts/session-NN.jsonl: Claude Code stream-json, or the
+events of `codex exec --json`) and the
 worker queue files (queue/requests, queue/heartbeat.json, queue/worker.json): no Slurm query. The live line
 (terminal only) says what a pending run waits for: worker job queued, starting, running on the GPU.
 orchestrator.log gets the finished lines and each phase of each run.
@@ -18,6 +19,7 @@ from __future__ import annotations
 import json
 import re
 import os
+import shlex
 import shutil
 import sys
 import threading
@@ -58,11 +60,24 @@ def run_summary(entry: dict) -> str:
     return f"{deck}: " + ", ".join(parts)
 
 
-class Transcript:
-    """Incremental reader of one Claude Code stream-json transcript. `done` collects the finished items
-    (thinking spells, tool calls) in order; `activity()` says what is going on now."""
+def unwrap_shell(cmd: str) -> str:
+    """The script of `/bin/bash -lc 'SCRIPT'` (how Codex reports a shell command), else cmd."""
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return cmd
+    if len(argv) == 3 and Path(argv[0]).name in ("bash", "sh", "zsh") and argv[1] in ("-lc", "-c"):
+        return argv[2]
+    return cmd
 
-    def __init__(self, path: Path, now: float | None = None):
+
+class Transcript:
+    """Incremental reader of one agent transcript (agent "claude": Claude Code stream-json; "codex": `codex exec
+    --json` events). `done` collects the finished items (thinking spells, tool calls) in order; `activity()` says
+    what is going on now."""
+
+    def __init__(self, path: Path, now: float | None = None, agent: str = "claude"):
+        self.agent = agent
         self.path, self.offset, self.buf = path, 0, ""
         self.pending: dict[str, dict] = {}  # tool_use id -> {name, input, t}
         self.last_result = time.time() if now is None else now  # the agent has been thinking since
@@ -91,6 +106,8 @@ class Transcript:
 
     def event(self, e: dict, now: float | None = None) -> None:
         now = time.time() if now is None else now
+        if self.agent == "codex":
+            return self.codex_event(e, now)
         msg = e.get("message") if isinstance(e, dict) else None
         content = msg.get("content") if isinstance(msg, dict) else None
         if not isinstance(content, list):
@@ -107,6 +124,37 @@ class Transcript:
                                       "end": now, "result": _text(c.get("content"))})
                     if not self.pending:
                         self.last_result = now
+
+    def codex_event(self, e: dict, now: float) -> None:
+        """codex-rs/exec/src/exec_events.rs: item.started / item.completed of a command_execution (`command`,
+        `aggregated_output`), item.completed of a file_change (`changes[].path`). Thinking = the gaps."""
+        if not isinstance(e, dict) or not isinstance(e.get("item"), dict):
+            return
+        it, kind = e["item"], e.get("type")
+        if it.get("type") == "command_execution":
+            cmd = unwrap_shell(str(it.get("command", "")))
+            if kind == "item.started":
+                self._thinking_done(now)
+                self.pending[it.get("id")] = {"name": "Bash", "input": {"command": cmd}, "t": now}
+                self.tool_calls += 1
+            elif kind == "item.completed":
+                t = self.pending.pop(it.get("id"), None)
+                if t is None:  # never seen starting
+                    self._thinking_done(now)
+                    t = {"name": "Bash", "input": {"command": cmd}, "t": now}
+                    self.tool_calls += 1
+                self.done.append({"kind": classify(t)[0], "name": t["name"], "input": t["input"], "start": t["t"],
+                                  "end": now, "result": str(it.get("aggregated_output", ""))})
+                if not self.pending:
+                    self.last_result = now
+        elif it.get("type") == "file_change" and kind == "item.completed":
+            self._thinking_done(now)
+            paths = " ".join(str(c.get("path", "")) for c in it.get("changes") or [] if isinstance(c, dict))
+            self.done.append({"kind": "tool", "name": "Edit", "input": {"file_path": paths}, "start": now,
+                              "end": now, "result": str(it.get("status", ""))})
+            self.tool_calls += 1
+            if not self.pending:
+                self.last_result = now
 
     def finish(self, now: float | None = None) -> None:
         """End of the session: the last spell of thinking (the agent's final message) is finished too."""
@@ -182,9 +230,9 @@ class StatusLine(threading.Thread):
         self.session: tuple[int, Transcript] | None = None
         self.run_state: tuple[str, str] | None = None  # (deck, phase) last logged
 
-    def start_session(self, n: int, transcript: Path) -> None:
+    def start_session(self, n: int, transcript: Path, agent: str = "claude") -> None:
         with self.lock:
-            self.session = (n, Transcript(transcript))
+            self.session = (n, Transcript(transcript, agent=agent))
 
     def end_session(self) -> None:
         with self.lock:

@@ -117,7 +117,7 @@ def test_add_study_rows_files(tmp_path):
     assert ok["deck_file"] == f"https://huggingface.co/datasets/{REPO}/blob/main/matrices/m1/results/h100/petsc/runs/{ok['run']}.yaml"
     assert ok["reasoning"].endswith("matrices/m1/results/h100/petsc/reasoning.md")
     assert ok["versions"] == {"petsc": "3.26.1", "cuda": "12.8.0"}
-    assert (ok["agent_model"], ok["agent_effort"], ok["budget"]) == ("m-1", "medium", 5)
+    assert (ok["agent"], ok["agent_model"], ok["agent_effort"], ok["budget"]) == ("claude", "m-1", "medium", 5)
     f = ds / P.rel(REPO, ok["deck_file"])
     assert D.load(f)["lib"] == "petsc" and f.read_text().endswith(PETSC_DECK)
     assert "-ksp_type cg -pc_type gamg" in f.read_text()
@@ -168,3 +168,24 @@ def test_push_plan(tmp_path):
     assert dele == ["matrices/m1/results/h100/petsc/runs/old-run.yaml"]
     up, dele = P.plan_push(ds, remote, ["matrices/m1/expert_amd.yaml"])
     assert "matrices/m1/expert_amd.yaml" in dele
+
+
+def test_agent_column(tmp_path):
+    ds, c = make(tmp_path)
+    (c / "orchestrator.log").write_text("[x] campaign /w/agent c: agent codex model None effort high mode slurm budget 5\n")
+    assert P.agent_of(c) == ("codex", None, "high")
+    (c / "orchestrator.log").write_text("[x] campaign c: agent cmd:my cli {prompt_file} model None effort None mode local\n")
+    assert P.agent_of(c) == ("cmd", None, None)
+    (c / "orchestrator.log").write_text("[x] campaign c: agent codex model a effort None mode slurm budget 5\n"
+                                        "[y] campaign c: agent claude model a effort None mode slurm budget 5\n")
+    with pytest.raises(SystemExit, match="several agent settings"):
+        P.agent_of(c)
+    # rows published before the column: agent studies get "claude" when results.jsonl is rewritten
+    old = {k: None for k in P.ROW_KEYS if k != "agent"}
+    P.write_jsonl(ds / "results.jsonl", [dict(old, matrix="mx", gpu="g", lib="hypre", kind="agent", run="o1"),
+                                          dict(old, matrix="mx", gpu="g", lib="hypre", kind="expert", run="o2")])
+    (c / "orchestrator.log").write_text("[x] campaign c: agent codex model m effort low mode slurm budget 5\n")
+    P.add_study([str(c)], None, None, None, ds, REPO, offline=True)
+    rows = {r["run"]: r for r in P.read_jsonl(ds / "results.jsonl")}
+    assert rows["o1"]["agent"] == "claude" and rows["o2"]["agent"] is None
+    assert {r["agent"] for r in rows.values() if r["matrix"] == "m1"} == {"codex"}

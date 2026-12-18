@@ -36,8 +36,9 @@ Main options (all of them, with their defaults: `sma campaign --help`):
 | `--krylov`, `--amg` | all | restrict the Krylov families (cg, gmres, bicgstab), AMG families (classical, aggregation) |
 | `--mem-limit-gb G` | GPU capacity | peak GPU memory a valid configuration may use |
 | `--note "..."` | | a message added to the agent's instructions, e.g. a target to beat |
-| `--model M` | Claude Code's default | e.g. `claude-opus-5-5` |
-| `--effort E` | Claude Code's default | reasoning effort: low, medium, high, xhigh, max |
+| `--agent A` | claude | the agent CLI: `claude` (Claude Code), `codex` (OpenAI Codex, [below](#codex)), or `cmd:'TEMPLATE'` ([below](#another-agent-cli)) |
+| `--model M` | the agent's default | e.g. `claude-opus-5-5`; for Codex an OpenAI model name |
+| `--effort E` | the agent's default | reasoning effort: low, medium, high, xhigh, max (passed as is; Codex accepts the levels its model supports) |
 | `--mode local` | slurm | run the worker on this machine (a GPU workstation) |
 | `--no-exclusive` | exclusive node | share the GPU node: cheaper, noisier timings |
 
@@ -147,16 +148,48 @@ sma dataset get NAME                 # one matrix -> $SMA_WORK/data/NAME, ready 
 
 Details: [dataset.md](dataset.md).
 
+## Codex
+
+**Not tested yet**: written from Codex's sources (openai/codex, December 2026) and documentation, never run.
+Please report what breaks.
+
+`--agent codex` runs the OpenAI Codex CLI instead of Claude Code, with the same prompt, the same relaunches,
+live status line, login check and wait for a usage-limit reset:
+
+```bash
+curl -fsSL https://chatgpt.com/codex/install.sh | sh      # or: npm install -g @openai/codex
+codex login --device-auth                                 # ChatGPT plan; or: printenv OPENAI_API_KEY | codex login --with-api-key
+codex login status                                        # exit code 0 = logged in
+sma campaign $C --system $SMA_WORK/data/NAME --lib muelu --agent codex [--model M] [--effort E]
+```
+
+Each session is `codex exec --json --ephemeral --sandbox workspace-write` in the campaign directory (transcript:
+`transcripts/session-NN.jsonl`, Codex's JSON events). sma gives the campaign a Codex home of its own (`CODEX_HOME`),
+`$SMA_WORK/codex-home/<campaign>-<hash>/`, rewritten before each session, so your own Codex config, rules, memories,
+MCP servers and AGENTS.md files are not used:
+
+- `config.toml`: no approval prompts, sandbox `workspace-write` (the agent's shell commands may write only in the
+  campaign directory and /tmp), no network, no web search;
+- `rules/sma.rules`: `sma` (and `cd`) run outside the sandbox, as do `squeue`/`sacct` (or `nvidia-smi`/`rocm-smi`
+  with `--mode local`); `sma campaign`, `dataset`, `build`, `prepare`, `catalog`, `worker start/stop` are forbidden;
+- `auth.json`: a link to your login (`${CODEX_HOME:-~/.codex}/auth.json`; Codex keeps a refreshed login there).
+  A keyring login is not visible to sma: use the default file storage, or set `CODEX_API_KEY`.
+
+**Difference with Claude Code**: Codex's sandbox cannot make part of the campaign directory read-only, so the
+agent's own shell commands could edit the record (`journal.jsonl`, `runs/`, `queue/`). sma's own writes and the
+budget are not affected. `sma campaign` prints a warning. Everything else in "What the agent may do"
+([design.md](design.md#what-the-agent-may-do)) holds.
+
 ## Another agent CLI
 
-The built-in agent is Claude Code (`--agent claude`, the default). Any other CLI agent (Codex, ...) runs with
-`--agent cmd:'TEMPLATE'`, where `{prompt_file}`, `{workdir}`, `{model}` and `{effort}` are replaced (run through bash, in
+The built-in agents are Claude Code (`--agent claude`, the default) and Codex (`--agent codex`). Any other CLI agent
+runs with `--agent cmd:'TEMPLATE'`, where `{prompt_file}`, `{workdir}`, `{model}` and `{effort}` are replaced (run through bash, in
 the campaign directory), e.g. `--agent cmd:'mycli --prompt-file {prompt_file}'`. Before that:
 
-- **log that CLI in yourself** (sma checks the login of Claude Code only): a CLI that is not logged in fails
+- **log that CLI in yourself** (sma checks the login of Claude Code and Codex only): a CLI that is not logged in fails
   each session, and the campaign ends after 2 sessions without a run; its output is in `transcripts/session-NN.jsonl` / `.err`;
 - it runs with **your full user rights**: the limits of "What the agent may do" (docs/design.md) are Claude
-  Code settings, so a `cmd:` agent could edit the record. `sma campaign` prints a warning.
+  Code settings (or Codex config), so a `cmd:` agent could edit the record. `sma campaign` prints a warning.
 
 ## Limitations
 
@@ -183,6 +216,8 @@ the campaign directory), e.g. `--agent cmd:'mycli --prompt-file {prompt_file}'`.
 | `sbatch failed: ... account` | `export SBATCH_ACCOUNT=<project>` (Jean Zay: `<project>@h100`, list with `idrproj`) |
 | a job waits for a busy CPU partition | `--on gpu` (shared GPU node) or `--partition NAME`, on `prepare`, `build --drivers` |
 | `Claude Code is not logged in on this node` (at start, or `end: agent not logged in ...` in a campaign) | run `claude`, then `/login`; check `claude auth status`; rerun the same `sma campaign` command (it resumes) |
+| `Codex is not logged in on this node` / `codex (Codex CLI) not found in PATH` | install Codex and run `codex login --device-auth` (or set `CODEX_API_KEY`); check `codex login status`; rerun the same `sma campaign` command (it resumes) |
+| `no Codex login file ...` | your login is in the keyring: log in again with the file storage (Codex's default), or set `CODEX_API_KEY` |
 | a `cmd:` agent campaign ends at once: "2 consecutive sessions without a new run", 0 runs | read `transcripts/session-01.*`: often the CLI is not logged in |
 | the campaign seems stuck | the status line says whether the agent is thinking, using a tool, or waiting on a run (and whether the worker job is queued); details in `transcripts/session-NN.jsonl` |
 | a deck is "refused (not charged)" | `sma gpu-check DECK` says which value and why |

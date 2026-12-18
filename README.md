@@ -1,6 +1,6 @@
 # solver-market-agentic
 
-A toolbox that lets an AI agent (Claude Code) find the fastest **GPU** solver for your sparse linear system
+A toolbox that lets an AI agent (Claude Code or Codex) find the fastest **GPU** solver for your sparse linear system
 `Ax = b`: a Krylov method plus an algebraic multigrid (AMG) preconditioner, chosen and tuned among three
 libraries built on your machine. The tools enforce a budget of configurations, measure each one on a GPU
 node, check the true residual, and record why the agent tried it. You get the fastest valid configuration
@@ -25,7 +25,11 @@ Example: a 2.6M-row 2D diffusion matrix on one H100, MueLu only. The agent went 
 - **[Claude Code](https://claude.com/claude-code)** installed and **logged in** on the login node: `claude`, then
   `/login`. Check with `claude auth status` (`"loggedIn": true`; logins expire). `sma campaign` refuses to
   start without it, and stops if the login is lost mid-campaign (resume with the same command after `/login`).
-  Codex or another agent CLI: [docs/usage.md](docs/usage.md#another-agent-cli).
+  **Or [Codex](https://developers.openai.com/codex/cli)** (`--agent codex`; not tested yet): install
+  (`curl -fsSL https://chatgpt.com/codex/install.sh | sh`), log in on the login node (`codex login --device-auth`, or
+  an API key), check with `codex login status`. Details and the one difference with Claude Code (the record is
+  not protected from the agent's shell): [docs/usage.md](docs/usage.md#codex). Another agent CLI:
+  [docs/usage.md](docs/usage.md#another-agent-cli).
 - About 10 GB and 120k files (inodes) in a work directory, and 1-2 h for the build (once per machine).
 
 ## Install
@@ -75,8 +79,8 @@ sma campaign $SMA_WORK/campaigns/poisson64 --system $SMA_WORK/data/poisson64 --l
   (systems from applications): `sma dataset get NAME` (into `$SMA_WORK/data/NAME`).
 - `sma campaign` tunes one library (`--lib hypre`, `muelu` or `petsc`; one campaign per library to compare
   them). It runs the agent, starts a GPU job when it submits its first configuration, and stops
-  everything at the end. Main options: `--tol` (default 1e-8, true relative residual), `--solves-per-setup`;
-  all of them: `sma campaign --help`.
+  everything at the end. Main options: `--tol` (default 1e-8, true relative residual), `--solves-per-setup`,
+  `--agent codex` (Codex instead of Claude Code), `--model`, `--effort`; all of them: `sma campaign --help`.
 - **Result**: `$SMA_WORK/campaigns/poisson64/index.md` links the best configuration (`best.yaml`), the chart,
   the ranked table and the agent's notes (`reasoning.md`).
 - **Publish** to the public dataset (Hugging Face write access): `sma dataset add-study CAMPAIGN_DIR...`

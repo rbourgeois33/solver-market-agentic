@@ -102,3 +102,37 @@ def test_help_shows_defaults(capsys):
         main(["--help"])
     out = " ".join(capsys.readouterr().out.split())
     assert "(hypre, muelu, petsc); required for a new campaign" in out and "(default: 100)" in out and "(default: 02:00:00)" in out
+
+
+def codex_cmd(kind, i, cmd, out=""):
+    item = {"id": i, "type": "command_execution", "command": cmd, "aggregated_output": out, "exit_code": None,
+            "status": "in_progress" if kind == "item.started" else "completed"}
+    return {"type": kind, "item": item}
+
+
+def test_codex_transcript(tmp_path):
+    tr = Transcript(tmp_path / "none.jsonl", now=0, agent="codex")
+    tr.event({"type": "thread.started", "thread_id": "t"}, now=1)
+    tr.event({"type": "item.completed", "item": {"id": "r", "type": "reasoning", "text": "hmm"}}, now=4)
+    tr.event(codex_cmd("item.started", "item_0", "/bin/bash -lc 'cat decks/a.yaml'"), now=5)
+    assert tr.activity(now=6)[:2] == ("tool", "Bash  cat decks/a.yaml")
+    tr.event(codex_cmd("item.completed", "item_0", "/bin/bash -lc 'cat decks/a.yaml'", "x: 1\n"), now=7)
+    tr.event(codex_cmd("item.started", "item_1", "bash -lc \"sma run decks/d05.yaml --why 'h'\""), now=10)
+    assert tr.activity(now=11) == ("run", "d05.yaml", 10)
+    tr.event(codex_cmd("item.completed", "item_1", "bash -lc \"sma run decks/d05.yaml --why 'h'\"", "ok"), now=30)
+    tr.event({"type": "item.completed", "item": {"id": "f", "type": "file_change", "status": "completed",
+                                                  "changes": [{"path": "reasoning.md", "kind": "update"}]}}, now=40)
+    tr.event(codex_cmd("item.completed", "item_9", "ls"), now=40.5)  # completed without a start: still listed
+    tr.event({"type": "turn.completed", "usage": {"input_tokens": 1}}, now=42)
+    tr.finish(now=50)
+    assert [d["kind"] for d in tr.done] == ["thinking", "tool", "thinking", "run", "thinking", "tool", "tool",
+                                            "thinking"]
+    assert tr.tool_calls == 4 and tr.done[1]["result"] == "x: 1\n"
+    assert finished_line(tr.done[3]).endswith("run   sma run decks/d05.yaml --why 'h'")
+    assert finished_line(tr.done[5]).endswith("Edit  reasoning.md")
+
+
+def test_unwrap_shell():
+    from sma.status import unwrap_shell
+    assert unwrap_shell("/bin/bash -lc 'ls -l'") == "ls -l"
+    assert unwrap_shell("ls -l") == "ls -l" and unwrap_shell("bash -lc 'unbalanced") == "bash -lc 'unbalanced"

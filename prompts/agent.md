@@ -95,7 +95,7 @@ Keep `reasoning.md` up to date, in this structure:
    why, ideas left untried, build suggestions.
 
 Every `sma run` needs `--why`: the hypothesis these configurations test, in one sentence. Append to
-`reasoning.md` with `sma note` (or the Edit tool).
+`reasoning.md` with `sma note` (or by editing the file).
 
 ## Stopping
 - The budget is a maximum, not a target. You may stop early when further runs are not expected to

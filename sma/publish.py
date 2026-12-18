@@ -29,7 +29,7 @@ import yaml
 
 ROW_KEYS = ("matrix", "gpu", "lib", "kind", "expert_label", "run", "valid", "failure_reason", "solve_ms",
             "setup_ms", "iterations", "true_relres", "peak_mem_gib", "speedup_vs_expert", "deck", "deck_file",
-            "reasoning", "tol", "solves_per_setup", "budget", "agent_model", "agent_effort", "versions",
+            "reasoning", "tol", "solves_per_setup", "budget", "agent", "agent_model", "agent_effort", "versions",
             "sma_commit", "date")
 TOP_FILES = ("README.md", "matrices.jsonl", "results.jsonl")
 
@@ -195,14 +195,17 @@ def failure_reason(e: dict) -> str | None:
     return f"not converged: true relres {rr:.1e}" if rr is not None else "not converged"
 
 
-def agent_of(d: Path) -> tuple[str | None, str | None]:
-    """(model, effort) the campaign's agent ran with (orchestrator.log)."""
+def agent_of(d: Path) -> tuple[str | None, str | None, str | None]:
+    """(agent, model, effort) the campaign's agent ran with (orchestrator.log: "agent A model M effort E"); agent
+    claude | codex | cmd (any `cmd:` template)."""
     f = d / "orchestrator.log"
-    found = set(re.findall(r"model (\S+) effort (\S+)", f.read_text())) if f.exists() else set()
+    found = {("cmd" if a.startswith("cmd:") else a, m, e) for a, m, e in
+             re.findall(r": agent (.+?) model (\S+) effort (\S+) mode ", f.read_text())} if f.exists() else set()
     if len(found) > 1:
         raise SystemExit(f"{d}: the campaign ran with several agent settings {sorted(found)}: one study = one setting")
-    (model, effort), = found or {(None, None)}
-    return (None if model == "None" else model), (None if effort == "None" else effort)
+    (agent, model, effort), = found or {(None, None, None)}
+    none = lambda x: None if x == "None" else x
+    return agent, none(model), none(effort)
 
 
 def versions(e: dict, lib: str) -> dict:
@@ -378,7 +381,7 @@ def run_file(row: dict, run_dir: Path, deck_txt: str, repeats: int | None) -> st
 def _rows(c: Path, runs: list[dict], kind: str, matrix: str, gdir: str, gpu: str, repo: str,
           label: str | None, files: dict[str, str]) -> list[dict]:
     p = json.loads((c / "campaign.json").read_text())
-    model, effort = agent_of(c) if kind == "agent" else (None, None)
+    agent, model, effort = agent_of(c) if kind == "agent" else (None, None, None)
     out = []
     for e in runs:
         r = e.get("result") or {}
@@ -392,7 +395,8 @@ def _rows(c: Path, runs: list[dict], kind: str, matrix: str, gdir: str, gpu: str
                "peak_mem_gib": round(r["gpu_mem_peak_bytes"] / 2**30, 2) if r.get("gpu_mem_peak_bytes") else None,
                "speedup_vs_expert": None, "deck": deck_txt, "deck_file": None, "reasoning": None,
                "tol": p["tol"], "solves_per_setup": p["solves_per_setup"],
-               "budget": p["budget"] if kind == "agent" else None, "agent_model": model, "agent_effort": effort,
+               "budget": p["budget"] if kind == "agent" else None, "agent": agent, "agent_model": model,
+               "agent_effort": effort,
                "versions": versions(e, lib), "sma_commit": e.get("sma_commit"),
                "date": time.strftime("%Y-%m-%d", time.localtime(e["submitted"]))}
         path = f"matrices/{matrix}/results/{gdir}/{lib}/{'runs' if kind == 'agent' else 'expert'}/{e['id']}.yaml"
@@ -461,6 +465,9 @@ def add_study(dirs: list[str], expert: str | None, label: str | None, gdir_opt: 
     for path, txt in files.items():
         (ds / path).parent.mkdir(parents=True, exist_ok=True)
         (ds / path).write_text(txt)
+    for r in kept:  # rows published before the `agent` column: every agent study then ran Claude Code
+        if r.get("kind") == "agent" and "agent" not in r:
+            r["agent"] = "claude"
     rows = kept + new
     set_speedups(rows)
     write_jsonl(ds / "results.jsonl", [{k: r.get(k) for k in ROW_KEYS} for r in rows])
